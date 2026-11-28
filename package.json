@@ -1,0 +1,60 @@
+{
+  "name": "@shadojus/open-sky-telemetry",
+  "version": "1.0.0",
+  "description": "Zero-dependency offline Sun/Moon ephemeris, Keplerian+J2 satellite pass prediction, NOAA SWPC space weather & aurora oval: library, REST server (OpenAPI 3.1), CLI and MCP server.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20.10.0"
+  },
+  "bin": {
+    "open-sky-telemetry": "./src/cli.mjs"
+  },
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs"
+    },
+    "./ephemeris": "./src/ephemeris.mjs",
+    "./orbit": "./src/orbit.mjs",
+    "./spaceweather": "./src/spaceweather.mjs",
+    "./server": "./src/server.mjs",
+    "./mcp": "./src/mcp.mjs"
+  },
+  "types": "./src/index.d.ts",
+  "files": [
+    "src/",
+    "data/",
+    "tools/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "start": "node ./src/cli.mjs serve",
+    "mcp": "node ./src/cli.mjs mcp",
+    "build:data": "node ./tools/build-data.mjs",
+    "sync": "node ./tools/build-data.mjs --sync",
+    "check": "node ./tools/build-data.mjs --check"
+  },
+  "keywords": [
+    "satellite",
+    "orbit",
+    "tle",
+    "omm",
+    "celestrak",
+    "iss",
+    "ephemeris",
+    "sunrise",
+    "moon-phase",
+    "aurora",
+    "space-weather",
+    "kp-index",
+    "mcp"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shadojus/open-sky-telemetry.git"
+  },
+  "dependencies": {}
+}

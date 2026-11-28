@@ -1,0 +1,468 @@
+"""Comprehensive unit and parity test suite for shadojus_sky_telemetry.
+
+Tests include:
+- Parity verification with Node reference outputs in python/tests/fixtures/parity.json:
+  * Sun alt/az within 0.01 deg
+  * Sun/Moon event times within 60 s
+  * Moon phase and illumination within 0.001
+  * Satellite lat/lng within 0.01 deg and altitude within 0.1 km
+  * Pass count equal and AOS/TCA/LOS within 5 s
+  * Aurora visibility and boundary results exact match
+- TLE parsing unit tests:
+  * ISS TLE parsing
+  * Line checksum validation & failure detection
+  * Alpha-5 catalogue number decoding
+  * Multi-line TLE block parsing (2-line & 3-line)
+- SkyTelemetry client unit tests:
+  * Seed loading, resolving by NORAD ID, name, and aliases (iss, tiangong, hubble)
+  * Overhead satellite calculation and ranking
+  * Ground track generation
+  * Add custom TLE
+  * Health status and metadata
+- Ephemeris unit tests:
+  * to_millis with diverse inputs
+  * Day/night terminator computation
+- Network safety and mock live fetchers:
+  * URL allow-list enforcement
+  * Mock tests for fetch_celestrak_gp and fetch_kp_index
+- CLI subprocess smoke tests.
+"""
+
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import MagicMock, patch
+
+# Ensure the package is importable regardless of test invocation directory
+_PKG_DIR = Path(__file__).resolve().parents[1]
+if str(_PKG_DIR) not in sys.path:
+    sys.path.insert(0, str(_PKG_DIR))
+
+from shadojus_sky_telemetry import (
+    SkyTelemetry,
+    assert_allowed_url,
+    aurora_boundary_latitude,
+    aurora_oval,
+    aurora_visibility,
+    decode_catalog_number,
+    ephemeris,
+    fetch_celestrak_gp,
+    fetch_kp_index,
+    geomagnetic_coordinates,
+    ground_track,
+    kp_to_g_scale,
+    look_angles,
+    moon_phase,
+    moon_position,
+    moon_times,
+    next_passes,
+    normalize_elements,
+    parse_tle,
+    parse_tle_text,
+    satellite_position,
+    sun_position,
+    sun_times,
+    terminator,
+    tle_checksum,
+    to_millis,
+)
+
+
+def _parse_iso(s: str) -> datetime:
+    s_clean = s.replace("Z", "+00:00").replace("z", "+00:00")
+    dt = datetime.fromisoformat(s_clean)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+class TestSkyParity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixtures_dir = Path(__file__).resolve().parent / "fixtures"
+        cls.fixture_path = fixtures_dir / "parity.json"
+        with open(cls.fixture_path, "r", encoding="utf-8") as f:
+            cls.parity = json.load(f)
+
+        seed_path = _PKG_DIR / "shadojus_sky_telemetry" / "data" / "seed.json"
+        with open(seed_path, "r", encoding="utf-8") as f:
+            cls.seed = json.load(f)
+
+    def test_sun_parity(self):
+        """Sun alt/az within 0.01 deg and event times within 60 s."""
+        for item in self.parity["ephemeris"]:
+            lat = item["lat"]
+            lng = item["lng"]
+            t = item["timestamp"]
+            calc_sun = sun_position(lat, lng, t)
+            exp_sun = item["sun"]
+
+            self.assertAlmostEqual(
+                calc_sun["altitudeDeg"], exp_sun["altitudeDeg"], delta=0.01
+            )
+            self.assertAlmostEqual(
+                calc_sun["azimuthDeg"], exp_sun["azimuthDeg"], delta=0.01
+            )
+
+            calc_st = sun_times(lat, lng, t)
+            exp_st = item["sunTimes"]
+            self.assertEqual(calc_st["date"], exp_st["date"])
+            self.assertEqual(calc_st["polar"], exp_st["polar"])
+
+            for time_key in ["sunrise", "solarNoon", "sunset", "civilDawn", "civilDusk"]:
+                t_calc = calc_st[time_key]
+                t_exp = exp_st[time_key]
+                if t_exp is None:
+                    self.assertIsNone(t_calc)
+                else:
+                    self.assertIsNotNone(t_calc)
+                    dt_calc = _parse_iso(t_calc)
+                    dt_exp = _parse_iso(t_exp)
+                    diff_sec = abs((dt_calc - dt_exp).total_seconds())
+                    self.assertLessEqual(
+                        diff_sec,
+                        60.0,
+                        f"Sun event {time_key} diff {diff_sec}s > 60s at {item['name']} {t}",
+                    )
+
+    def test_moon_parity(self):
+        """Moon phase/illumination within 0.001 and moonrise/moonset within 60 s."""
+        for item in self.parity["ephemeris"]:
+            lat = item["lat"]
+            lng = item["lng"]
+            t = item["timestamp"]
+
+            calc_ph = moon_phase(t)
+            exp_ph = item["moonPhase"]
+            self.assertAlmostEqual(calc_ph["phase"], exp_ph["phase"], delta=0.001)
+            self.assertAlmostEqual(
+                calc_ph["illumination"], exp_ph["illumination"], delta=0.001
+            )
+            self.assertEqual(calc_ph["phaseName"], exp_ph["phaseName"])
+            self.assertEqual(calc_ph["waxing"], exp_ph["waxing"])
+
+            calc_mt = moon_times(lat, lng, t)
+            exp_mt = item["moonTimes"]
+            self.assertEqual(calc_mt["alwaysUp"], exp_mt["alwaysUp"])
+            self.assertEqual(calc_mt["alwaysDown"], exp_mt["alwaysDown"])
+
+            for time_key in ["moonrise", "moonset"]:
+                t_calc = calc_mt[time_key]
+                t_exp = exp_mt[time_key]
+                if t_exp is None:
+                    self.assertIsNone(t_calc)
+                else:
+                    self.assertIsNotNone(t_calc)
+                    dt_calc = _parse_iso(t_calc)
+                    dt_exp = _parse_iso(t_exp)
+                    diff_sec = abs((dt_calc - dt_exp).total_seconds())
+                    self.assertLessEqual(
+                        diff_sec,
+                        60.0,
+                        f"Moon event {time_key} diff {diff_sec}s > 60s at {item['name']} {t}",
+                    )
+
+    def test_orbit_position_and_look_parity(self):
+        """Satellite lat/lng within 0.01 deg & altitude within 0.1 km."""
+        for o in self.parity["orbit"]:
+            nid = o["noradId"]
+            s = next(x for x in self.seed["satellites"] if x["noradId"] == nid)
+            omm = s["omm"]
+
+            for exp_pos in o["positions"]:
+                calc_pos = satellite_position(omm, exp_pos["timestamp"])
+                self.assertAlmostEqual(
+                    calc_pos["lat"], exp_pos["lat"], delta=0.01, msg=f"Lat mismatch for {nid}"
+                )
+                self.assertAlmostEqual(
+                    calc_pos["lng"], exp_pos["lng"], delta=0.01, msg=f"Lng mismatch for {nid}"
+                )
+                self.assertAlmostEqual(
+                    calc_pos["altitudeKm"],
+                    exp_pos["altitudeKm"],
+                    delta=0.1,
+                    msg=f"Altitude mismatch for {nid}",
+                )
+                self.assertEqual(calc_pos["sunlit"], exp_pos["sunlit"])
+
+            calc_look = look_angles(omm, 52.52, 13.405, "2026-11-28T12:00:00Z")
+            exp_look = o["look"]
+            self.assertAlmostEqual(calc_look["azimuthDeg"], exp_look["azimuthDeg"], delta=0.1)
+            self.assertAlmostEqual(calc_look["elevationDeg"], exp_look["elevationDeg"], delta=0.1)
+            self.assertAlmostEqual(calc_look["rangeKm"], exp_look["rangeKm"], delta=1.0)
+            self.assertEqual(calc_look["sunlit"], exp_look["sunlit"])
+
+    def test_pass_parity(self):
+        """Pass count equal and AOS/TCA/LOS within 5 s."""
+        for o in self.parity["orbit"]:
+            nid = o["noradId"]
+            s = next(x for x in self.seed["satellites"] if x["noradId"] == nid)
+            calc_passes = next_passes(
+                s["omm"], 52.52, 13.405, hours=24.0, start="2026-11-28T12:00:00Z"
+            )
+            exp_passes = o["passes"]
+            self.assertEqual(
+                len(calc_passes),
+                len(exp_passes),
+                f"Pass count mismatch for noradId={nid}: {len(calc_passes)} vs {len(exp_passes)}",
+            )
+            for cp, ep in zip(calc_passes, exp_passes):
+                for time_key in ["aos", "tca", "los"]:
+                    dt_calc = _parse_iso(cp[time_key])
+                    dt_exp = _parse_iso(ep[time_key])
+                    diff_sec = abs((dt_calc - dt_exp).total_seconds())
+                    self.assertLessEqual(
+                        diff_sec,
+                        5.0,
+                        f"Pass {time_key} diff {diff_sec}s > 5s for noradId={nid}",
+                    )
+                self.assertEqual(cp["visible"], ep["visible"])
+                self.assertEqual(cp["sunlit"], ep["sunlit"])
+                self.assertAlmostEqual(cp["maxElevationDeg"], ep["maxElevationDeg"], delta=0.5)
+
+    def test_space_weather_and_aurora_parity(self):
+        """Aurora results, G-scale, and geomagnetic coordinates exact match."""
+        for item in self.parity["gscale"]:
+            kp = item["kp"]
+            self.assertEqual(kp_to_g_scale(kp), item["g"])
+            self.assertEqual(aurora_boundary_latitude(kp), item["boundary"])
+
+        for item in self.parity["geomag"]:
+            res = geomagnetic_coordinates(item["lat"], item["lng"])
+            self.assertEqual(res["geomagLat"], item["geomagLat"])
+            self.assertEqual(res["geomagLng"], item["geomagLng"])
+
+        for item in self.parity["aurora"]:
+            res = aurora_visibility(item["lat"], item["lng"], item["kp"])
+            self.assertEqual(res, item["result"])
+
+
+class TestOrbitAndTLE(unittest.TestCase):
+    def setUp(self):
+        self.iss_l1 = (
+            "1 25544U 98067A   26332.04031741  .00004674  00000+0  90938-4 0  9999"
+        )
+        self.iss_l2 = (
+            "2 25544  51.6312 209.2135 0007395  72.8625 287.3173 15.49639368597158"
+        )
+
+    def test_iss_tle_parsing(self):
+        """Parse official ISS TLE and verify normalized elements."""
+        el = parse_tle(self.iss_l1, self.iss_l2, "ISS (ZARYA)")
+        self.assertEqual(el["noradId"], 25544)
+        self.assertEqual(el["name"], "ISS (ZARYA)")
+        self.assertAlmostEqual(el["inclinationDeg"], 51.6312, places=4)
+        self.assertAlmostEqual(el["eccentricity"], 0.0007395, places=7)
+        self.assertAlmostEqual(el["meanMotionRevPerDay"], 15.49639368, places=6)
+        self.assertAlmostEqual(el["semiMajorAxisKm"], 6796.42, delta=0.1)
+        self.assertAlmostEqual(el["perigeeKm"], 413.26, delta=0.2)
+        self.assertAlmostEqual(el["apogeeKm"], 423.31, delta=0.2)
+
+    def test_tle_checksum_failure(self):
+        """Corrupted TLE checksum must raise ValueError."""
+        corrupt_l1 = self.iss_l1[:-1] + "8"
+        with self.assertRaises(ValueError):
+            parse_tle(corrupt_l1, self.iss_l2)
+
+        corrupt_l2 = self.iss_l2[:-1] + "0"
+        with self.assertRaises(ValueError):
+            parse_tle(self.iss_l1, corrupt_l2)
+
+    def test_alpha5_catalog_decoding(self):
+        """Alpha-5 catalogue numbers decode correctly, standard numbers parse, invalid reject."""
+        self.assertEqual(decode_catalog_number("25544"), 25544)
+        self.assertEqual(decode_catalog_number("A0001"), 100001)
+        self.assertEqual(decode_catalog_number("B1234"), 111234)
+        self.assertEqual(decode_catalog_number("Z9999"), 339999)
+
+        # 'I' and 'O' are skipped in Alpha-5
+        with self.assertRaises(ValueError):
+            decode_catalog_number("I0001")
+        with self.assertRaises(ValueError):
+            decode_catalog_number("O0001")
+        with self.assertRaises(ValueError):
+            decode_catalog_number("INVALID")
+
+    def test_parse_tle_text(self):
+        """Parse a multi-line TLE block with 3 lines."""
+        text = f"ISS\n{self.iss_l1}\n{self.iss_l2}"
+        res = parse_tle_text(text)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["name"], "ISS")
+        self.assertEqual(res[0]["noradId"], 25544)
+
+
+class TestSkyTelemetryClient(unittest.TestCase):
+    def setUp(self):
+        self.sky = SkyTelemetry()
+
+    def test_resolve_and_aliases(self):
+        self.assertEqual(self.sky.resolve(25544)["noradId"], 25544)
+        self.assertEqual(self.sky.resolve("25544")["noradId"], 25544)
+        self.assertEqual(self.sky.resolve("iss")["noradId"], 25544)
+        self.assertEqual(self.sky.resolve("tiangong")["noradId"], 48274)
+        self.assertEqual(self.sky.resolve("hubble")["noradId"], 20580)
+        with self.assertRaises(KeyError):
+            self.sky.resolve("nonexistent_satellite_xyz")
+
+    def test_list_satellites(self):
+        sats = self.sky.list_satellites(group="stations")
+        self.assertGreaterEqual(len(sats), 1)
+        self.assertTrue(all(s["group"] == "stations" for s in sats))
+
+    def test_overhead_ranking(self):
+        res = self.sky.overhead(52.52, 13.405, "2026-11-28T12:00:00Z", min_elevation_deg=0.0)
+        self.assertIn("satellites", res)
+        # Satellites must be sorted by elevation desc
+        elevations = [s["elevationDeg"] for s in res["satellites"]]
+        self.assertEqual(elevations, sorted(elevations, reverse=True))
+
+    def test_ground_track(self):
+        track = self.sky.ground_track(25544, start="2026-11-28T12:00:00Z", minutes=10, step_sec=60)
+        self.assertEqual(len(track), 11)
+        self.assertTrue(all("lat" in pt and "lng" in pt for pt in track))
+
+    def test_add_tle(self):
+        iss_l1 = "1 25544U 98067A   26332.04031741  .00004674  00000+0  90938-4 0  9999"
+        iss_l2 = "2 25544  51.6312 209.2135 0007395  72.8625 287.3173 15.49639368597158"
+        count = self.sky.add_tle(f"{iss_l1}\n{iss_l2}", group="custom")
+        self.assertEqual(count, 1)
+
+    def test_health_and_sources(self):
+        h = self.sky.health()
+        self.assertEqual(h["status"], "ok")
+        self.assertEqual(h["version"], "1.0.0")
+        srcs = self.sky.sources()
+        self.assertIsInstance(srcs, dict)
+
+
+class TestEphemerisHelpers(unittest.TestCase):
+    def test_to_millis(self):
+        # Numeric seconds vs millis
+        self.assertEqual(to_millis(1718971200), 1718971200000.0)
+        self.assertEqual(to_millis(1718971200000), 1718971200000.0)
+        # ISO string with Z
+        self.assertEqual(to_millis("2024-06-21T12:00:00Z"), 1718971200000.0)
+        # None produces recent time
+        self.assertGreater(to_millis(), 1700000000000.0)
+        # Invalid input
+        with self.assertRaises(ValueError):
+            to_millis("not a timestamp")
+        with self.assertRaises(ValueError):
+            to_millis(float("nan"))
+
+    def test_terminator(self):
+        term = terminator("2024-06-21T12:00:00Z", steps=36)
+        self.assertIn("subsolar", term)
+        self.assertEqual(len(term["points"]), 37)
+        self.assertEqual(term["nightPole"], "south")
+
+
+class TestNetworkSafety(unittest.TestCase):
+    def test_host_allowlist_rejection(self):
+        """assert_allowed_url must refuse non-allowlisted hosts, non-https, and credentialed URLs."""
+        with self.assertRaises(ValueError):
+            assert_allowed_url("http://celestrak.org/elements")
+        with self.assertRaises(ValueError):
+            assert_allowed_url("https://example.com/data")
+        with self.assertRaises(ValueError):
+            assert_allowed_url("https://evil.org/malicious")
+        with self.assertRaises(ValueError):
+            assert_allowed_url("https://user:pass@celestrak.org/data")
+        with self.assertRaises(ValueError):
+            assert_allowed_url("https://celestrak.org:8443/data")
+
+        self.assertEqual(
+            assert_allowed_url("https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=json"),
+            "https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=json",
+        )
+        self.assertEqual(
+            assert_allowed_url("https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json"),
+            "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json",
+        )
+
+    @patch("shadojus_sky_telemetry.client.fetch_json")
+    def test_fetch_celestrak_gp_mocked(self, mock_fetch):
+        mock_fetch.return_value = [
+            {
+                "OBJECT_NAME": "TEST SAT",
+                "NORAD_CAT_ID": 99999,
+                "EPOCH": "2026-11-28T00:00:00Z",
+                "MEAN_MOTION": 15.0,
+                "ECCENTRICITY": 0.001,
+                "INCLINATION": 51.6,
+                "RA_OF_ASC_NODE": 100.0,
+                "ARG_OF_PERICENTER": 50.0,
+                "MEAN_ANOMALY": 10.0,
+            }
+        ]
+        res = fetch_celestrak_gp("stations")
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["NORAD_CAT_ID"], 99999)
+
+    @patch("shadojus_sky_telemetry.client.fetch_json")
+    def test_fetch_kp_index_mocked(self, mock_fetch):
+        mock_fetch.return_value = [
+            {"time_tag": "2026-11-28 00:00:00.000", "Kp": "3.33"}
+        ]
+        res = fetch_kp_index()
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["kp"], 3.33)
+
+
+class TestCLISubprocessSmoke(unittest.TestCase):
+    def _run_cli(self, *args):
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(_PKG_DIR)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        cmd = [sys.executable, "-B", "-m", "shadojus_sky_telemetry", *args]
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, f"CLI command {' '.join(args)} failed: {res.stderr}")
+        return res.stdout
+
+    def test_cli_ephemeris(self):
+        out = self._run_cli("ephemeris", "--lat", "52.52", "--lng", "13.405", "--time", "2026-11-28T12:00:00Z", "--json")
+        data = json.loads(out)
+        self.assertEqual(data["lat"], 52.52)
+        self.assertEqual(data["lng"], 13.405)
+        self.assertIn("sun", data)
+        self.assertIn("moon", data)
+
+    def test_cli_satellites(self):
+        out = self._run_cli("satellites", "--group", "stations", "--json")
+        data = json.loads(out)
+        self.assertIsInstance(data, list)
+        self.assertGreaterEqual(len(data), 1)
+        self.assertTrue(any(s["noradId"] == 25544 for s in data))
+
+    def test_cli_overhead(self):
+        out = self._run_cli("overhead", "--lat", "52.52", "--lng", "13.405", "--time", "2026-11-28T12:00:00Z", "--json")
+        data = json.loads(out)
+        self.assertIn("satellites", data)
+        self.assertIn("count", data)
+
+    def test_cli_passes(self):
+        out = self._run_cli("passes", "iss", "--lat", "52.52", "--lng", "13.405", "--time", "2026-11-28T12:00:00Z", "--json")
+        data = json.loads(out)
+        self.assertIsInstance(data, list)
+        self.assertGreaterEqual(len(data), 1)
+
+    def test_cli_space_weather(self):
+        out = self._run_cli("space-weather", "--lat", "69.65", "--lng", "18.96", "--json")
+        data = json.loads(out)
+        self.assertIn("kp", data)
+        self.assertIn("aurora", data)
+
+    def test_cli_sources(self):
+        out = self._run_cli("sources", "--json")
+        data = json.loads(out)
+        self.assertIsInstance(data, (dict, list))
+
+
+if __name__ == "__main__":
+    unittest.main()

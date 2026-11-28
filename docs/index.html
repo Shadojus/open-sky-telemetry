@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="description" content="Open Sky Telemetry: orbital ground tracks, day/night terminator, aurora oval and satellite passes. Static, zero-dependency.">
+<title>Open Sky Telemetry</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#map">Skip to map</a>
+<header class="top">
+  <h1><span class="dot" aria-hidden="true"></span>OPEN SKY TELEMETRY</h1>
+  <div class="clock" aria-live="off"><span id="utc" class="mono">--</span><span id="mode" class="tag">NOW</span></div>
+</header>
+
+<section class="controls" aria-label="Time and filters">
+  <div class="group">
+    <button id="btnNow" type="button">Now</button>
+    <button id="btnPlay" type="button" aria-pressed="false">&#9654; Play</button>
+    <label class="slider">Time offset
+      <input id="scrub" type="range" min="-720" max="720" step="1" value="0" aria-describedby="scrubOut">
+      <output id="scrubOut" class="mono">+0.0 h</output>
+    </label>
+  </div>
+  <div class="group" role="group" aria-label="Satellite group filter" id="filters"></div>
+  <div class="group">
+    <label class="chk"><input id="live" type="checkbox"> Live data</label>
+    <span id="liveStatus" class="tag" role="status">SEED</span>
+  </div>
+</section>
+<p id="warn" class="warn" role="alert" hidden></p>
+
+<main class="grid">
+  <section class="panel wide" aria-label="Ground track map">
+    <div class="ph"><h2>Ground track</h2><span id="mapInfo" class="mono dim"></span></div>
+    <svg id="map" viewBox="0 0 360 180" role="img" aria-label="World map with satellite positions, day/night terminator and aurora ovals. Click to set the observer location." tabindex="0"></svg>
+    <div class="legend mono">
+      <span><i class="sw sun"></i>sunlit</span><span><i class="sw ecl"></i>eclipsed</span>
+      <span><i class="sw sel"></i>selected</span><span><i class="sw obs"></i>observer</span>
+      <span><i class="sw aur"></i>aurora oval</span><span><i class="sw twi"></i>twilight civil/naut/astro</span>
+    </div>
+  </section>
+
+  <section class="panel" aria-label="Satellite">
+    <div class="ph"><h2>Satellite</h2></div>
+    <label>Selected <select id="satSel"></select></label>
+    <dl id="satInfo" class="readout"></dl>
+    <div class="ph sub"><h3>Sky plot</h3></div>
+    <svg id="sky" viewBox="-110 -110 220 220" role="img" aria-label="Polar sky plot of selected satellite"></svg>
+  </section>
+
+  <section class="panel" aria-label="Observer">
+    <div class="ph"><h2>Observer</h2></div>
+    <div class="row">
+      <label>Lat <input id="lat" type="number" step="0.01" min="-90" max="90" value="48.14"></label>
+      <label>Lng <input id="lng" type="number" step="0.01" min="-180" max="180" value="11.58"></label>
+      <button id="btnGeo" type="button">Use my location</button>
+    </div>
+    <dl id="obsInfo" class="readout"></dl>
+    <div class="moonrow"><svg id="moon" viewBox="-30 -30 60 60" role="img" aria-label="Moon phase"></svg><div id="moonTxt" class="mono"></div></div>
+  </section>
+
+  <section class="panel" aria-label="Aurora">
+    <div class="ph"><h2>Aurora radar</h2><span id="kpTxt" class="mono dim"></span></div>
+    <svg id="aurora" viewBox="-110 -110 220 220" role="img" aria-label="Polar radar of the northern aurora oval with Kp gauge"></svg>
+    <p id="aurVerdict" class="verdict mono"></p>
+  </section>
+
+  <section class="panel wide" aria-label="Passes">
+    <div class="ph"><h2>Next passes (24 h)</h2><span id="passInfo" class="mono dim"></span></div>
+    <div class="tw"><table id="passes">
+      <thead><tr><th>AOS (UTC)</th><th>TCA</th><th>LOS</th><th>Max el</th><th>AOS az</th><th>LOS az</th><th>Visible</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+</main>
+
+<footer>
+  <p>Orbital elements: CelesTrak; space weather: NOAA SWPC. Land outline: Natural Earth 110m (public domain). Licensed MIT.</p>
+  <p class="dim">Positions are SGP4-class approximations for education; not for navigation or safety use.</p>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

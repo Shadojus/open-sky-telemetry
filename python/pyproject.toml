@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shadojus-sky-telemetry"
+version = "1.0.0"
+description = "Deterministic offline Sun/Moon ephemeris, Keplerian+J2 satellite orbit propagation, NOAA SWPC space weather & aurora oval."
+readme = "README.md"
+authors = [
+    { name = "shadojus" }
+]
+license = { text = "MIT" }
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: Astronomy",
+]
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+sky-telemetry = "shadojus_sky_telemetry.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["shadojus_sky_telemetry*"]
+
+[tool.setuptools.package-data]
+shadojus_sky_telemetry = ["data/*.json"]
