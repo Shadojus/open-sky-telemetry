@@ -23,6 +23,7 @@ dependencies = []
 
 [project.scripts]
 sky-telemetry = "shadojus_sky_telemetry.cli:main"
+open-sky-telemetry = "shadojus_sky_telemetry.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

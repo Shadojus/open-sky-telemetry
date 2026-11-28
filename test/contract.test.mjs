@@ -473,3 +473,111 @@ test('MCP stdio + CLI end-to-end (child processes)', async () => {
   assert.equal(bad.status, 2);
   assert.match(run('--help').stdout, /Usage/);
 });
+
+test('remediation regressions: live refresh across SDK/REST/MCP/CLI, CLI coords & boolean flags, HTTP 400 & ETag', async () => {
+  // 1. Docs .nojekyll & workflow_dispatch-only workflows
+  assert.ok(existsSync(join(ROOT, 'docs/.nojekyll')), 'docs/.nojekyll must exist');
+  for (const wf of ['.github/workflows/ci.yml', '.github/workflows/pages.yml']) {
+    const yml = readFileSync(join(ROOT, wf), 'utf8');
+    assert.match(yml, /workflow_dispatch:/);
+    assert.doesNotMatch(yml, /\bpush:|\bpull_request:/);
+  }
+
+  // 2. SDK live: true with 5-min TTL cache + graceful seed fallback
+  const fresh = { ...omm(25544), EPOCH: '2026-11-28T11:30:00.000000', MEAN_ANOMALY: 77.7 };
+  let gpHits = 0;
+  const okSky = new sky.SkyTelemetry({
+    fetchImpl: async (url) => {
+      gpHits++;
+      assert.match(url, /GROUP=stations/);
+      return new Response(JSON.stringify([fresh]), { status: 200 });
+    },
+  });
+  assert.equal(okSky.cacheMs, 5 * 60 * 1000);
+  const satsLive = await okSky.listSatellites({ group: 'stations', live: true });
+  assert.equal(satsLive.isLive, true);
+  assert.equal(satsLive.fallback, false);
+  assert.equal(gpHits, 1);
+  const posLive = await okSky.position('ISS', T, { live: true });
+  assert.equal(posLive.isLive, true);
+  assert.equal(posLive.fallback, false);
+  assert.equal(gpHits, 1, '5-min TTL cache prevents duplicate CelesTrak fetch');
+  const overLive = await okSky.overhead(52.52, 13.405, { timestamp: T, live: true });
+  assert.equal(overLive.isLive, true);
+  assert.equal(overLive.fallback, false);
+  const passesLive = await okSky.nextPasses('ISS', 52.52, 13.405, { start: T, hours: 12, live: true });
+  assert.equal(passesLive.isLive, true);
+  assert.equal(passesLive.fallback, false);
+  assert.ok(passesLive.length >= 1);
+
+  const failSky = new sky.SkyTelemetry({
+    fetchImpl: async () => { throw new Error('network down'); },
+  });
+  const fbOver = await failSky.overhead(52.52, 13.405, { timestamp: T, live: true });
+  assert.equal(fbOver.isLive, false);
+  assert.equal(fbOver.fallback, true);
+  assert.match(fbOver.liveError, /network down/);
+  const fbSw = await failSky.spaceWeather({ lat: 52.52, lng: 13.405, live: true });
+  assert.equal(fbSw.source, 'seed');
+  assert.equal(fbSw.isLive, false);
+  assert.equal(fbSw.fallback, true);
+
+  // 3. REST: ?live=1, HTTP 400 on invalid limit / partial lat, whole-second default ETag 304 on overhead
+  await withServer({ sky: okSky, now: () => Math.floor(Date.parse(T) / 1000) * 1000 }, async (base) => {
+    const rSat = await fetch(`${base}/v1/satellites?group=stations&live=1`);
+    assert.equal(rSat.status, 200);
+    const bSat = await rSat.json();
+    assert.equal(bSat.isLive, true);
+    assert.equal(bSat.fallback, false);
+
+    const rOver = await fetch(`${base}/v1/satellites/overhead?lat=52.52&lng=13.405`);
+    assert.equal(rOver.status, 200);
+    const etag = rOver.headers.get('etag');
+    assert.ok(etag);
+    const rOver304 = await fetch(`${base}/v1/satellites/overhead?lat=52.52&lng=13.405`, { headers: { 'if-none-match': etag } });
+    assert.equal(rOver304.status, 304);
+
+    assert.equal((await fetch(`${base}/v1/satellites?limit=abc`)).status, 400);
+    assert.equal((await fetch(`${base}/v1/satellites/overhead?lat=52.52&lng=13.405&limit=abc`)).status, 400);
+    assert.equal((await fetch(`${base}/v1/space-weather?lat=52.52`)).status, 400);
+    assert.equal((await fetch(`${base}/v1/space-weather?lng=13.405`)).status, 400);
+    assert.equal((await fetch(`${base}/v1/satellites?id=25544&lat=52.52`)).status, 400);
+  });
+
+  // 4. MCP: live: true on list_tracked_satellites and find_satellites_overhead
+  const h = createHandler({ sky: okSky });
+  const call = async (name, args) => JSON.parse((await h({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } })).result.content[0].text);
+  const mcpList = await call('list_tracked_satellites', { group: 'stations', live: true });
+  assert.equal(mcpList.isLive, true);
+  assert.equal(mcpList.fallback, false);
+  assert.ok(Array.isArray(mcpList.satellites));
+  const mcpOver = await call('find_satellites_overhead', { lat: 52.52, lng: 13.405, timestamp: T, live: true });
+  assert.equal(mcpOver.isLive, true);
+  const mcpPass = await call('find_satellites_overhead', { lat: 52.52, lng: 13.405, timestamp: T, satellite: 'ISS', live: true });
+  assert.equal(mcpPass.isLive, true);
+  assert.ok(Array.isArray(mcpPass.passes));
+
+  // 5. CLI: comma and space positional coords + boolean flags before positional args
+  const run = (...a) => spawnSync(process.execPath, [join(ROOT, 'src/cli.mjs'), ...a], { encoding: 'utf8' });
+  const eComma = run('ephemeris', '48.14,11.58', '--time', T, '--json');
+  assert.equal(eComma.status, 0, eComma.stderr);
+  const eSpace = run('ephemeris', '48.14', '11.58', '--time', T, '--json');
+  assert.equal(eSpace.status, 0, eSpace.stderr);
+  assert.deepEqual(JSON.parse(eComma.stdout), JSON.parse(eSpace.stdout));
+
+  const oComma = run('overhead', '48.14,11.58', '--time', T, '--json');
+  assert.equal(oComma.status, 0, oComma.stderr);
+  const oSpace = run('overhead', '48.14', '11.58', '--time', T, '--json');
+  assert.equal(oSpace.status, 0, oSpace.stderr);
+  assert.equal(JSON.parse(oComma.stdout).count, JSON.parse(oSpace.stdout).count);
+
+  const pComma = run('passes', 'ISS', '48.14,11.58', '--time', T, '--json');
+  assert.equal(pComma.status, 0, pComma.stderr);
+  const pSpace = run('passes', 'ISS', '48.14', '11.58', '--time', T, '--json');
+  assert.equal(pSpace.status, 0, pSpace.stderr);
+  assert.equal(JSON.parse(pComma.stdout).length, JSON.parse(pSpace.stdout).length);
+
+  const posJsonFirst = run('position', '--json', 'ISS', '--time', T);
+  assert.equal(posJsonFirst.status, 0, posJsonFirst.stderr);
+  assert.equal(JSON.parse(posJsonFirst.stdout).noradId, 25544);
+});

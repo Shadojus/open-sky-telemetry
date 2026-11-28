@@ -9,7 +9,7 @@ Zero-dependency orbital satellite passes, space weather / aurora visibility, and
 - **100% Offline Deterministic Ephemeris (`src/ephemeris.mjs`)** — Solar altitude/azimuth (apparent & geometric), sunrise, solar noon, sunset, civil/nautical/astronomical twilight, golden & blue hours, polar day/night state, day/night terminator curves, plus lunar topocentric position, phase (`0..1`), illuminated fraction, lunar age, 8-phase name, and moonrise/moonset.
 - **Keplerian + J2 Secular Orbit Propagator (`src/orbit.mjs`)** — Propagates NORAD GP/OMM JSON records or 2/3-line TLEs (including Alpha-5 catalogue IDs and checksum verification) with Brouwer mean-motion recovery, J2 secular nodal regression / apsidal precession, and `MEAN_MOTION_DOT` drag decay. Computes ECI/ECEF/WGS-84 sub-satellite state, eclipse (`sunlit`) status, observer topocentric `(azimuthDeg, elevationDeg, rangeKm)`, ground tracks, and `nextPasses()` (bisection AOS/LOS + golden-section TCA).
 - **Space Weather & Aurora Oval (`src/spaceweather.mjs`)** — NOAA SWPC planetary `Kp` parser (both object and legacy array formats), NOAA `G0`–`G5` geomagnetic storm scale, solar wind summary (`speedKms`, `btNt`, `bzNt`), IGRF-14 centred-dipole geomagnetic coordinates, Feldstein–Starkov equatorward auroral boundary, and observer aurora likelihood (`polar-cap`, `overhead`, `horizon`, `unlikely`).
-- **Bundled Seed + Strict HTTPS Live Adapters (`data/seed.json`, `data/SOURCES.json`)** — Ships with 42 real GP/OMM orbital element sets (ISS, CSS Tiangong, Crew Dragon, Hubble, Terra, Aqua, XRISM, NOAA-20/21, Suomi NPP, Meteor-M2 series, MetOp, GOES-18/19, Himawari-9, Meteosat-11, Starlink sample) and a baseline NOAA SWPC `Kp` + DSCOVR/ACE solar-wind snapshot. Optional live refresh enforces an HTTPS-only host allow-list (`celestrak.org`, `services.swpc.noaa.gov`) with `redirect: 'error'` and >= 2-hour CelesTrak group caching.
+- **Bundled Seed + Strict HTTPS Live Adapters (`data/seed.json`, `data/SOURCES.json`)** — Ships with 42 real GP/OMM orbital element sets (ISS, CSS Tiangong, Crew Dragon, Hubble, Terra, Aqua, XRISM, NOAA-20/21, Suomi NPP, Meteor-M2 series, MetOp, GOES-18/19, Himawari-9, Meteosat-11, Starlink sample) and a baseline NOAA SWPC `Kp` + DSCOVR/ACE solar-wind snapshot. Optional live refresh (`--live` / `?live=1` / `live: true`) enforces an HTTPS-only host allow-list (`celestrak.org`, `services.swpc.noaa.gov`) with `redirect: 'error'`, a 5-minute TTL cache, and graceful seed fallback (`{ isLive, fallback }`).
 - **Browser-Safe Core & Cross-Language Parity** — `src/ephemeris.mjs`, `src/orbit.mjs`, and `src/spaceweather.mjs` import zero `node:*` modules and run identically in Node, Deno, Bun, and browsers. The Python port in `python/` (`shadojus-sky-telemetry`) is tested directly against Node reference fixtures (`python/tests/fixtures/parity.json`).
 
 ---
@@ -57,12 +57,12 @@ console.log(auroraVisibility(69.65, 18.96, 5));
 ### CLI
 
 ```bash
-node src/cli.mjs ephemeris --lat 52.52 --lng 13.405 --time 2026-11-28T20:00:00Z
-node src/cli.mjs satellites --group stations
-node src/cli.mjs position ISS --time 2026-11-28T12:00:00Z
-node src/cli.mjs overhead --lat 52.52 --lng 13.405 --min-elevation 10
-node src/cli.mjs passes ISS --lat 52.52 --lng 13.405 --hours 24
-node src/cli.mjs space-weather --lat 69.65 --lng 18.96
+node src/cli.mjs ephemeris 48.14,11.58 --time 2026-11-28T20:00:00Z
+node src/cli.mjs satellites --group stations --live
+node src/cli.mjs position ISS --live
+node src/cli.mjs overhead 52.52,13.405 --min-elevation 10 --live
+node src/cli.mjs passes ISS 52.52 13.405 --hours 24 --live
+node src/cli.mjs space-weather --lat 69.65 --lng 18.96 --live
 node src/cli.mjs sources
 ```
 
@@ -146,7 +146,7 @@ npm run check
 
 All live network calls are opt-in and restricted to `https://celestrak.org` and `https://services.swpc.noaa.gov` (see [`data/SOURCES.json`](./data/SOURCES.json)):
 
-- **Orbital elements:** CelesTrak (Dr. T.S. Kelso), derived from the US Space Force public GP catalogue. Live mode caches each group for at least 2 hours in accordance with CelesTrak polling guidelines.
+- **Orbital elements:** CelesTrak (Dr. T.S. Kelso), derived from the US Space Force public GP catalogue. Live mode caches each group for 5 minutes by default (configurable via `cacheMs`) with automatic seed fallback.
 - **Space weather:** NOAA Space Weather Prediction Center (`noaa-planetary-k-index.json` and Real-Time Solar Wind summary, public domain under 17 U.S.C. 105).
 - **Docs basemap:** Natural Earth 1:110m land outlines (public domain).
 

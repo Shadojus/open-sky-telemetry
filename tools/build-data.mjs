@@ -6,12 +6,11 @@
 //   node tools/build-data.mjs --sync     # offline: only mirror existing seed/core into docs/ + python/
 //   node tools/build-data.mjs --check    # offline: exit 1 if mirrors drift from data/ + src/
 //   SKY_CACHE_DIR=/tmp/x node tools/build-data.mjs   # reuse <group>.json / kp.json etc. from a cache dir
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
-const args = new Set(process.argv.slice(2));
 
 /** Curated selection: NORAD id -> group. Real objects, all on CelesTrak GP. */
 export const SELECTION = {
@@ -38,7 +37,7 @@ async function getJson(name, url) {
   return res.json();
 }
 
-async function buildSeed() {
+export async function buildSeed() {
   const { normalizeElements, classifyOrbit } = await import('../src/orbit.mjs');
   const { parseKpRows, parseSolarWindSummary, auroraBoundaryLatitude, kpToGScale } = await import('../src/spaceweather.mjs');
   const satellites = [];
@@ -48,7 +47,6 @@ async function buildSeed() {
     if (sel.ids) {
       picked = sel.ids.map((id) => { const r = rows.find((o) => o.NORAD_CAT_ID === id); if (!r) throw new Error(`NORAD ${id} missing from ${sel.source}`); return r; });
     } else {
-      // Deterministic sample spread across the list (different shells/planes).
       const sorted = [...rows].sort((a, b) => a.NORAD_CAT_ID - b.NORAD_CAT_ID);
       picked = Array.from({ length: sel.sample }, (_, k) => sorted[Math.floor((k * sorted.length) / sel.sample)]);
     }
@@ -88,7 +86,7 @@ const MIRRORS = [
   ['data/SOURCES.json', 'python/shadojus_sky_telemetry/data/SOURCES.json'],
 ];
 
-function syncMirrors(check) {
+export function syncMirrors(check) {
   let drift = 0;
   for (const [from, to] of MIRRORS) {
     const src = readFileSync(join(ROOT, from), 'utf8');
@@ -103,13 +101,22 @@ function syncMirrors(check) {
   return drift;
 }
 
-if (args.has('--check')) {
-  process.exit(syncMirrors(true) ? 1 : 0);
-} else {
-  if (!args.has('--sync')) {
-    const seed = await buildSeed();
-    writeFileSync(join(ROOT, 'data/seed.json'), JSON.stringify(seed, null, 1) + '\n');
-    console.log(`seed.json: ${seed.satellites.length} satellites, Kp ${seed.spaceWeather.kp.value} @ ${seed.spaceWeather.kp.time}`);
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try { return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; }
+  catch { return false; }
+})();
+
+if (isMain) {
+  const args = new Set(process.argv.slice(2));
+  if (args.has('--check')) {
+    process.exit(syncMirrors(true) ? 1 : 0);
+  } else {
+    if (!args.has('--sync')) {
+      const seed = await buildSeed();
+      writeFileSync(join(ROOT, 'data/seed.json'), JSON.stringify(seed, null, 1) + '\n');
+      console.log(`seed.json: ${seed.satellites.length} satellites, Kp ${seed.spaceWeather.kp.value} @ ${seed.spaceWeather.kp.time}`);
+    }
+    syncMirrors(false);
   }
-  syncMirrors(false);
 }

@@ -1,11 +1,14 @@
 // Zero-dependency REST server (node:http). OpenAPI 3.1.0 at /openapi.json.
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { SkyTelemetry, VERSION, GROUPS } from './index.mjs';
 
 const latP = { name: 'lat', in: 'query', required: true, schema: { type: 'number', minimum: -90, maximum: 90 } };
 const lngP = { name: 'lng', in: 'query', required: true, schema: { type: 'number', minimum: -180, maximum: 180 } };
-const tP = { name: 't', in: 'query', required: false, description: 'ISO-8601 timestamp or unix seconds/ms (default: now)', schema: { type: 'string' } };
+const tP = { name: 't', in: 'query', required: false, description: 'ISO-8601 timestamp or unix seconds/ms (default: now, bucketed to whole seconds)', schema: { type: 'string' } };
+const liveP = { name: 'live', in: 'query', required: false, description: 'Refresh orbital elements or SWPC feeds live (5-min cache with seed fallback)', schema: { type: 'boolean', default: false } };
 const ok = (description) => ({ 200: { description, content: { 'application/json': { schema: { type: 'object' } } } }, 400: { $ref: '#/components/responses/BadRequest' } });
 
 export const OPENAPI = {
@@ -22,15 +25,15 @@ export const OPENAPI = {
       { name: 'id', in: 'query', description: 'NORAD id or name; returns elements + current position', schema: { type: 'string' } },
       { name: 'passes', in: 'query', description: 'With id + lat/lng: include next passes', schema: { type: 'boolean' } },
       { name: 'lat', in: 'query', schema: { type: 'number' } }, { name: 'lng', in: 'query', schema: { type: 'number' } },
-      { name: 'hours', in: 'query', schema: { type: 'number', default: 24, maximum: 240 } }, tP,
+      { name: 'hours', in: 'query', schema: { type: 'number', default: 24, maximum: 240 } }, tP, liveP,
       { name: 'limit', in: 'query', schema: { type: 'integer', default: 100 } }], responses: { ...ok('Satellites'), 404: { $ref: '#/components/responses/NotFound' } } } },
-    '/v1/satellites/overhead': { get: { operationId: 'satellitesOverhead', summary: 'Satellites above the observer horizon, highest first', parameters: [latP, lngP, tP,
+    '/v1/satellites/overhead': { get: { operationId: 'satellitesOverhead', summary: 'Satellites above the observer horizon, highest first', parameters: [latP, lngP, tP, liveP,
       { name: 'minElevation', in: 'query', schema: { type: 'number', default: 0 } },
       { name: 'group', in: 'query', schema: { type: 'string', enum: GROUPS } },
       { name: 'limit', in: 'query', schema: { type: 'integer', default: 25 } }], responses: ok('Overhead satellites') } },
     '/v1/space-weather': { get: { operationId: 'spaceWeather', summary: 'Kp, G-scale, solar wind and aurora verdict', parameters: [
       { name: 'lat', in: 'query', schema: { type: 'number' } }, { name: 'lng', in: 'query', schema: { type: 'number' } },
-      { name: 'live', in: 'query', schema: { type: 'boolean', default: false } },
+      liveP,
       { name: 'oval', in: 'query', description: 'Include auroral oval polylines', schema: { type: 'boolean' } }], responses: ok('Space weather') } },
     '/v1/sources': { get: { operationId: 'sources', summary: 'Upstream sources, licences, host allow-list', responses: ok('Sources') } },
   },
@@ -66,31 +69,62 @@ export class RateLimiter {
 }
 
 const bool = (v) => v === '1' || v === 'true' || v === 'yes';
-const reqNum = (sp, k) => { const v = sp.get(k); if (v === null || v.trim() === '') { const e = new RangeError(`${k} is required`); throw e; } return Number(v); };
+const reqNum = (sp, k) => {
+  const v = sp.get(k);
+  if (v === null || v.trim() === '') throw new RangeError(`${k} is required`);
+  const x = Number(v);
+  if (!Number.isFinite(x)) throw new RangeError(`${k} must be a finite number`);
+  return x;
+};
+const optNum = (sp, k, def, { min = -Infinity, max = Infinity, int = false } = {}) => {
+  if (!sp.has(k)) return def;
+  const v = sp.get(k);
+  if (v === null || v.trim() === '') throw new RangeError(`${k} must not be empty`);
+  const x = Number(v);
+  if (!Number.isFinite(x) || (int && !Number.isInteger(x)) || x < min || x > max) {
+    throw new RangeError(`${k} must be a ${int ? 'integer' : 'number'} in [${min}, ${max}]`);
+  }
+  return x;
+};
 
 export function createApp({ sky = new SkyTelemetry(), limiter = new RateLimiter(), now } = {}) {
+  const defaultT = () => (now ? now() : Math.floor(Date.now() / 1000) * 1000);
   const routes = {
     '/health': () => sky.health(),
     '/openapi.json': () => OPENAPI,
     '/v1/sources': () => sky.sources(),
-    '/v1/ephemeris': (sp) => sky.ephemeris(reqNum(sp, 'lat'), reqNum(sp, 'lng'), sp.get('t') ?? now?.()),
-    '/v1/satellites': (sp) => {
+    '/v1/ephemeris': (sp) => sky.ephemeris(reqNum(sp, 'lat'), reqNum(sp, 'lng'), sp.get('t') ?? defaultT()),
+    '/v1/satellites': async (sp) => {
+      const live = bool(sp.get('live'));
+      const meta = live ? await sky.ensureLive('stations') : { isLive: false, fallback: false };
       const id = sp.get('id');
       if (!id) {
-        const list = sky.listSatellites({ group: sp.get('group') || undefined, q: sp.get('q') || undefined, limit: Number(sp.get('limit') ?? 100) });
-        return { count: list.length, satellites: list, attribution: 'Orbital elements: CelesTrak' };
+        const limit = optNum(sp, 'limit', 100, { min: 1, max: 500, int: true });
+        const list = sky.listSatellites({ group: sp.get('group') || undefined, q: sp.get('q') || undefined, limit });
+        return { count: list.length, ...meta, satellites: list, attribution: 'Orbital elements: CelesTrak' };
       }
-      const t = sp.get('t') ?? now?.();
+      if (sp.has('lat') !== sp.has('lng')) throw new RangeError('both lat and lng are required when either is provided');
+      const t = sp.get('t') ?? defaultT();
       const sat = sky.getSatellite(id);
-      const out = { ...sat, position: sky.position(id, t) };
+      const out = { ...sat, ...meta, position: sky.position(id, t) };
       if (sp.has('lat') && sp.has('lng')) {
-        out.look = sky.look(id, reqNum(sp, 'lat'), reqNum(sp, 'lng'), { timestamp: t });
-        if (bool(sp.get('passes'))) out.passes = sky.nextPasses(id, reqNum(sp, 'lat'), reqNum(sp, 'lng'), { start: t, hours: Number(sp.get('hours') ?? 24) });
+        const lat = reqNum(sp, 'lat'), lng = reqNum(sp, 'lng');
+        out.look = sky.look(id, lat, lng, { timestamp: t });
+        if (bool(sp.get('passes'))) {
+          const hours = optNum(sp, 'hours', 24, { min: 0.01, max: 240 });
+          out.passes = sky.nextPasses(id, lat, lng, { start: t, hours });
+        }
       }
       return out;
     },
-    '/v1/satellites/overhead': (sp) => sky.overhead(reqNum(sp, 'lat'), reqNum(sp, 'lng'), { timestamp: sp.get('t') ?? now?.(), minElevationDeg: Number(sp.get('minElevation') ?? 0), group: sp.get('group') || undefined, limit: Number(sp.get('limit') ?? 25) }),
+    '/v1/satellites/overhead': async (sp) => {
+      const lat = reqNum(sp, 'lat'), lng = reqNum(sp, 'lng');
+      const minElevationDeg = optNum(sp, 'minElevation', 0, { min: -90, max: 90 });
+      const limit = optNum(sp, 'limit', 25, { min: 1, max: 500, int: true });
+      return sky.overhead(lat, lng, { timestamp: sp.get('t') ?? defaultT(), minElevationDeg, group: sp.get('group') || undefined, limit, live: bool(sp.get('live')) });
+    },
     '/v1/space-weather': async (sp) => {
+      if (sp.has('lat') !== sp.has('lng')) throw new RangeError('both lat and lng are required when either is provided');
       const lat = sp.has('lat') ? reqNum(sp, 'lat') : undefined, lng = sp.has('lng') ? reqNum(sp, 'lng') : undefined;
       const sw = await sky.spaceWeather({ lat, lng, live: bool(sp.get('live')) });
       if (bool(sp.get('oval'))) sw.oval = sky.auroraOval(sw.kp.value);
@@ -132,7 +166,13 @@ export function startServer({ port = Number(process.env.PORT ?? 8787), host = pr
   return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
 }
 
-if (process.argv[1]?.endsWith('server.mjs')) {
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try { return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; }
+  catch { return false; }
+})();
+
+if (isMain) {
   const s = await startServer();
   const a = s.address();
   console.error(`open-sky-telemetry listening on http://${a.address}:${a.port}`);

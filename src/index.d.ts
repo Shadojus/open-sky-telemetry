@@ -9,6 +9,8 @@ export const SUN_ALTITUDES: Readonly<{ sunrise: number; civil: number; nautical:
 export const MOON_PHASE_NAMES: readonly string[];
 export const SYNODIC_MONTH_DAYS: number;
 
+export interface LiveMeta { isLive: boolean; fallback: boolean; liveError?: string }
+
 // ---------- Ephemeris ----------
 export interface SunPosition {
   altitudeDeg: number; trueAltitudeDeg: number; azimuthDeg: number; hourAngleDeg: number;
@@ -107,17 +109,23 @@ export interface Seed {
   spaceWeather: { sourceIds: string[]; kp: { time: string; value: number; gScale: GScale; auroraBoundaryGeomagLatDeg: number }; kpSeries: KpRow[]; solarWind: SolarWind };
 }
 export interface SatelliteSummary { noradId: number; name: string; group: string; orbitClass: string; intlDesignator: string | null; epoch: string; inclinationDeg: number; eccentricity: number; periodMin: number; perigeeKm: number; apogeeKm: number; sourceId: string }
-export interface SpaceWeather { source: 'seed' | 'live'; kp: Seed['spaceWeather']['kp']; kpMax24h: number; kpSeries: KpRow[]; solarWind: SolarWind; attribution: string; aurora?: AuroraVisibility }
+export interface SpaceWeather extends LiveMeta { source: 'seed' | 'live'; kp: Seed['spaceWeather']['kp']; kpMax24h: number; kpSeries: KpRow[]; solarWind: SolarWind; attribution: string; aurora?: AuroraVisibility }
+export interface OverheadResult extends LiveMeta { lat: number; lng: number; timestamp: string; minElevationDeg: number; count: number; satellites: (LookAngles & { group: string; orbitClass: string })[] }
 
 export class SkyTelemetry {
   constructor(opts?: { seed?: Seed; fetchImpl?: typeof fetch; cacheMs?: number });
-  listSatellites(opts?: { group?: string; q?: string; limit?: number }): SatelliteSummary[];
+  ensureLive(group?: string): Promise<LiveMeta>;
+  listSatellites(opts?: { group?: string; q?: string; limit?: number; live?: false }): SatelliteSummary[] & LiveMeta;
+  listSatellites(opts: { group?: string; q?: string; limit?: number; live: true }): Promise<SatelliteSummary[] & LiveMeta>;
   getSatellite(id: string | number): SatelliteSummary & { omm: OMM };
-  position(id: string | number, timestamp?: Timestamp): SatellitePosition & { group: string };
+  position(id: string | number, timestamp?: Timestamp, opts?: { live?: false }): SatellitePosition & { group: string } & LiveMeta;
+  position(id: string | number, timestamp: Timestamp, opts: { live: true }): Promise<SatellitePosition & { group: string } & LiveMeta>;
   look(id: string | number, lat: number, lng: number, opts?: { timestamp?: Timestamp; heightM?: number }): LookAngles;
   groundTrack(id: string | number, opts?: { start?: Timestamp; minutes?: number; stepSec?: number }): ReturnType<typeof groundTrack>;
-  overhead(lat: number, lng: number, opts?: { timestamp?: Timestamp; minElevationDeg?: number; group?: string; limit?: number; heightM?: number }): { lat: number; lng: number; timestamp: string; minElevationDeg: number; count: number; satellites: (LookAngles & { group: string; orbitClass: string })[] };
-  nextPasses(id: string | number, lat: number, lng: number, opts?: PassOptions): Pass[];
+  overhead(lat: number, lng: number, opts?: { timestamp?: Timestamp; minElevationDeg?: number; group?: string; limit?: number; heightM?: number; live?: false }): OverheadResult;
+  overhead(lat: number, lng: number, opts: { timestamp?: Timestamp; minElevationDeg?: number; group?: string; limit?: number; heightM?: number; live: true }): Promise<OverheadResult>;
+  nextPasses(id: string | number, lat: number, lng: number, opts?: PassOptions & { live?: false }): Pass[] & LiveMeta;
+  nextPasses(id: string | number, lat: number, lng: number, opts: PassOptions & { live: true }): Promise<Pass[] & LiveMeta>;
   ephemeris(lat: number, lng: number, timestamp?: Timestamp): Ephemeris;
   spaceWeather(opts?: { lat?: number; lng?: number; live?: boolean }): Promise<SpaceWeather>;
   auroraOval(kp: number): ReturnType<typeof auroraOval>;

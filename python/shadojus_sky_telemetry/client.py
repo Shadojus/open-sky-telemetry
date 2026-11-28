@@ -200,10 +200,18 @@ def _to_iso_ms(ms: float) -> str:
 class SkyTelemetry:
     """Catalogue + engines bound together. Deterministic for a given seed + timestamp."""
 
-    def __init__(self, seed: Optional[Dict[str, Any]] = None, cache_ms: float = 7200000.0):
+    def __init__(self, seed: Optional[Dict[str, Any]] = None, cache_ms: float = 300000.0):
         self.cache_ms = cache_ms
         self._live: Dict[str, Any] = {}
         self.set_seed(seed if seed is not None else load_seed())
+
+    def ensure_live(self, group: str = "stations") -> Dict[str, Any]:
+        """Refresh CelesTrak GP elements with 5-min TTL cache and graceful seed fallback."""
+        try:
+            self.refresh_from_celestrak(group)
+            return {"isLive": True, "fallback": False}
+        except Exception as exc:
+            return {"isLive": False, "fallback": True, "liveError": str(exc)}
 
     def set_seed(self, seed: Dict[str, Any]) -> None:
         self.seed = seed
@@ -292,11 +300,13 @@ class SkyTelemetry:
         s = self.resolve(id_or_name)
         return {**SkyTelemetry.summary(s), "omm": s["omm"]}
 
-    def position(self, id_or_name: Any, timestamp: Any = None) -> Dict[str, Any]:
+    def position(self, id_or_name: Any, timestamp: Any = None, *, live: bool = False) -> Dict[str, Any]:
         """Get sub-satellite position at timestamp."""
+        meta = self.ensure_live("stations") if live else {"isLive": False, "fallback": False}
         s = self.resolve(id_or_name)
         pos = satellite_position(s["el"], timestamp)
         pos["group"] = s["group"]
+        pos.update(meta)
         return pos
 
     def look(
@@ -340,10 +350,12 @@ class SkyTelemetry:
         group: Optional[str] = None,
         limit: int = 20,
         height_m: float = 0.0,
+        live: bool = False,
     ) -> Dict[str, Any]:
         """Satellites above min_elevation_deg for an observer, highest first."""
         lat = _num(lat, "lat", -90.0, 90.0)
         lng = _num(lng, "lng", -180.0, 180.0)
+        meta = self.ensure_live("stations") if live else {"isLive": False, "fallback": False}
         ms = to_millis(timestamp)
         out = []
         for s in self.sats.values():
@@ -362,6 +374,7 @@ class SkyTelemetry:
             "timestamp": _to_iso_ms(ms),
             "minElevationDeg": min_elevation_deg,
             "count": len(out),
+            **meta,
             "satellites": out[: max(1, min(500, limit))],
         }
 
@@ -375,14 +388,20 @@ class SkyTelemetry:
         start: Any = None,
         min_elevation_deg: float = 10.0,
         height_m: float = 0.0,
+        live: bool = False,
     ) -> List[Dict[str, Any]]:
         """Predict passes over an observer."""
+        lat = _num(lat, "lat", -90.0, 90.0)
+        lng = _num(lng, "lng", -180.0, 180.0)
+        hours = _num(hours, "hours", 0.01, 240.0)
+        if live:
+            self.ensure_live("stations")
         s = self.resolve(id_or_name)
         return next_passes(
             s["el"],
-            _num(lat, "lat", -90.0, 90.0),
-            _num(lng, "lng", -180.0, 180.0),
-            hours=_num(hours, "hours", 0.01, 240.0),
+            lat,
+            lng,
+            hours=hours,
             start=start,
             min_elevation_deg=min_elevation_deg,
             height_m=height_m,
@@ -404,22 +423,36 @@ class SkyTelemetry:
         live: bool = False,
     ) -> Dict[str, Any]:
         """Seed (or live) Kp + solar wind, with optional observer aurora verdict."""
+        if (lat is not None) != (lng is not None):
+            raise ValueError("both lat and lng are required when either is provided")
         snap = self.seed.get("spaceWeather", {})
         source = "seed"
+        is_live = False
+        fallback = False
+        live_error: Optional[str] = None
         if live:
-            cached = self._live.get("sw")
-            now = time.time() * 1000.0
-            if cached and now - cached["at"] < min(self.cache_ms, 15 * 60000.0):
-                kp_series = cached["v"]["kpSeries"]
-                solar_wind = cached["v"]["solarWind"]
-            else:
-                kp_series = fetch_kp_index()
-                try:
-                    solar_wind = fetch_solar_wind()
-                except Exception:
-                    solar_wind = snap.get("solarWind")
-                self._live["sw"] = {"at": now, "v": {"kpSeries": kp_series, "solarWind": solar_wind}}
-            source = "live"
+            try:
+                cached = self._live.get("sw")
+                now = time.time() * 1000.0
+                if cached and now - cached["at"] < min(self.cache_ms, 5 * 60000.0):
+                    kp_series = cached["v"]["kpSeries"]
+                    solar_wind = cached["v"]["solarWind"]
+                else:
+                    kp_series = fetch_kp_index()
+                    try:
+                        solar_wind = fetch_solar_wind()
+                    except Exception:
+                        solar_wind = snap.get("solarWind")
+                    self._live["sw"] = {"at": now, "v": {"kpSeries": kp_series, "solarWind": solar_wind}}
+                source = "live"
+                is_live = True
+            except Exception as exc:
+                kp_series = snap.get("kpSeries", [])
+                solar_wind = snap.get("solarWind")
+                source = "seed"
+                is_live = False
+                fallback = True
+                live_error = str(exc)
         else:
             kp_series = snap.get("kpSeries", [])
             solar_wind = snap.get("solarWind")
@@ -430,6 +463,9 @@ class SkyTelemetry:
         kp_max_24h = max((r["kp"] for r in recent_8), default=kp)
         result: Dict[str, Any] = {
             "source": source,
+            "isLive": is_live,
+            "fallback": fallback,
+            **({"liveError": live_error} if live_error else {}),
             "kp": {
                 "time": latest["time"],
                 "value": kp,

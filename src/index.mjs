@@ -1,5 +1,6 @@
 // @shadojus/open-sky-telemetry — public API. Zero dependencies.
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ephemeris, toMillis } from './ephemeris.mjs';
@@ -39,14 +40,24 @@ export function assertAllowedUrl(url) {
   return u.toString();
 }
 
-/** Allow-listed JSON GET with timeout + size cap. */
+/** Allow-listed JSON GET with timeout + size cap (1 transient retry on default fetch). */
 export async function fetchJson(url, { fetchImpl = globalThis.fetch, timeoutMs = 15000, maxBytes = 8_000_000 } = {}) {
   const safe = assertAllowedUrl(url);
-  const res = await fetchImpl(safe, { headers: { accept: 'application/json', 'user-agent': `open-sky-telemetry/${VERSION}` }, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
-  if (!res.ok) throw new Error(`upstream ${new URL(safe).hostname} HTTP ${res.status}`);
-  const text = await res.text();
-  if (text.length > maxBytes) throw new Error('upstream payload too large');
-  return JSON.parse(text);
+  const attempts = fetchImpl === globalThis.fetch ? 2 : 1;
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetchImpl(safe, { headers: { accept: 'application/json', 'user-agent': `open-sky-telemetry/${VERSION}` }, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) throw new Error(`upstream ${new URL(safe).hostname} HTTP ${res.status}`);
+      const text = await res.text();
+      if (text.length > maxBytes) throw new Error('upstream payload too large');
+      return JSON.parse(text);
+    } catch (err) {
+      lastErr = err;
+      if (i + 1 < attempts) await new Promise((r) => setTimeout(r, 350));
+    }
+  }
+  throw lastErr;
 }
 
 /** Live CelesTrak GP group -> validated OMM records. */
@@ -73,14 +84,25 @@ export async function fetchSolarWind(opts = {}) {
 }
 
 const num = (v, name, lo, hi) => {
-  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
+  if (v === null || v === undefined || (typeof v === 'string' && v.trim() === '')) throw new RangeError(`${name} must be a number in [${lo}, ${hi}]`);
+  const n = typeof v === 'string' ? Number(v) : v;
   if (typeof n !== 'number' || !Number.isFinite(n) || n < lo || n > hi) throw new RangeError(`${name} must be a number in [${lo}, ${hi}]`);
   return n;
 };
 
+const attachArrayMeta = (arr, meta, aliasKey) => {
+  Object.defineProperties(arr, {
+    isLive: { value: meta.isLive, enumerable: false, configurable: true },
+    fallback: { value: meta.fallback, enumerable: false, configurable: true },
+    [aliasKey]: { value: arr, enumerable: false, configurable: true },
+    ...(meta.liveError ? { liveError: { value: meta.liveError, enumerable: false, configurable: true } } : {}),
+  });
+  return arr;
+};
+
 /** Catalogue + engines bound together. Deterministic for a given seed + timestamp. */
 export class SkyTelemetry {
-  constructor({ seed = loadSeed(), fetchImpl = globalThis.fetch, cacheMs = 2 * 3600 * 1000 } = {}) {
+  constructor({ seed = loadSeed(), fetchImpl = globalThis.fetch, cacheMs = 5 * 60 * 1000 } = {}) {
     this.fetchImpl = fetchImpl;
     this.cacheMs = cacheMs;
     this._live = new Map();
@@ -109,6 +131,16 @@ export class SkyTelemetry {
     };
   }
 
+  /** Refresh live CelesTrak elements (5-minute TTL cache by default) with graceful seed fallback. */
+  async ensureLive(group = 'stations') {
+    try {
+      await this.refreshFromCelesTrak(group);
+      return { isLive: true, fallback: false };
+    } catch (err) {
+      return { isLive: false, fallback: true, liveError: err?.message ?? String(err) };
+    }
+  }
+
   /** Resolve by NORAD id (number/string) or case-insensitive name/substring. */
   resolve(id) {
     if (id === undefined || id === null || id === '') throw new RangeError('satellite id is required');
@@ -122,8 +154,9 @@ export class SkyTelemetry {
     return hit;
   }
 
-  listSatellites({ group, q, limit = 100 } = {}) {
+  _listSatellitesSync({ group, q, limit = 100 } = {}) {
     if (group && !GROUPS.includes(group) && ![...this.sats.values()].some((s) => s.group === group)) throw new RangeError(`unknown group: ${group}`);
+    const lim = num(limit, 'limit', 1, 500);
     const ql = q ? String(q).toLowerCase() : null;
     const out = [];
     for (const s of this.sats.values()) {
@@ -131,12 +164,33 @@ export class SkyTelemetry {
       if (ql && !s.name.toLowerCase().includes(ql) && String(s.noradId) !== ql) continue;
       out.push(SkyTelemetry.summary(s));
     }
-    return out.slice(0, Math.max(1, Math.min(500, limit)));
+    return out.slice(0, Math.max(1, Math.min(500, Math.trunc(lim))));
+  }
+
+  listSatellites({ group, q, limit = 100, live = false } = {}) {
+    if (!live) {
+      return attachArrayMeta(this._listSatellitesSync({ group, q, limit }), { isLive: false, fallback: false }, 'satellites');
+    }
+    return this.ensureLive('stations').then((meta) => attachArrayMeta(this._listSatellitesSync({ group, q, limit }), meta, 'satellites'));
   }
 
   getSatellite(id) { const s = this.resolve(id); return { ...SkyTelemetry.summary(s), omm: s.omm }; }
 
-  position(id, timestamp) { const s = this.resolve(id); return { ...satellitePosition(s.el, timestamp), group: s.group }; }
+  position(id, timestamp, { live = false } = {}) {
+    let ts = timestamp;
+    if (timestamp && typeof timestamp === 'object' && !(timestamp instanceof Date)) {
+      live = Boolean(timestamp.live ?? live);
+      ts = timestamp.timestamp;
+    }
+    if (!live) {
+      const s = this.resolve(id);
+      return { ...satellitePosition(s.el, ts), group: s.group, isLive: false, fallback: false };
+    }
+    return this.ensureLive('stations').then((meta) => {
+      const s = this.resolve(id);
+      return { ...satellitePosition(s.el, ts), group: s.group, ...meta };
+    });
+  }
 
   look(id, lat, lng, { timestamp, heightM = 0 } = {}) {
     const s = this.resolve(id);
@@ -145,9 +199,11 @@ export class SkyTelemetry {
 
   groundTrack(id, opts = {}) { return groundTrack(this.resolve(id).el, opts); }
 
-  /** Satellites above `minElevationDeg` for an observer, highest first. */
-  overhead(lat, lng, { timestamp, minElevationDeg = 0, group, limit = 25, heightM = 0 } = {}) {
+  _overheadSync(lat, lng, { timestamp, minElevationDeg = 0, group, limit = 25, heightM = 0 } = {}) {
     lat = num(lat, 'lat', -90, 90); lng = num(lng, 'lng', -180, 180);
+    minElevationDeg = num(minElevationDeg, 'minElevationDeg', -90, 90);
+    limit = num(limit, 'limit', 1, 500);
+    if (group && !GROUPS.includes(group) && ![...this.sats.values()].some((s) => s.group === group)) throw new RangeError(`unknown group: ${group}`);
     const ms = toMillis(timestamp);
     const out = [];
     for (const s of this.sats.values()) {
@@ -158,29 +214,66 @@ export class SkyTelemetry {
       } catch { /* diverged element set */ }
     }
     out.sort((a, b) => b.elevationDeg - a.elevationDeg);
-    return { lat, lng, timestamp: new Date(ms).toISOString(), minElevationDeg, count: out.length, satellites: out.slice(0, Math.max(1, Math.min(500, limit))) };
+    return { lat, lng, timestamp: new Date(ms).toISOString(), minElevationDeg, count: out.length, satellites: out.slice(0, Math.max(1, Math.min(500, Math.trunc(limit)))) };
   }
 
-  nextPasses(id, lat, lng, { hours = 24, start, minElevationDeg = 10, heightM = 0 } = {}) {
-    const s = this.resolve(id);
-    return nextPasses(s.el, num(lat, 'lat', -90, 90), num(lng, 'lng', -180, 180), { hours: num(hours, 'hours', 0.01, 240), start, minElevationDeg, heightM });
+  /** Satellites above `minElevationDeg` for an observer, highest first. */
+  overhead(lat, lng, { timestamp, minElevationDeg = 0, group, limit = 25, heightM = 0, live = false } = {}) {
+    lat = num(lat, 'lat', -90, 90); lng = num(lng, 'lng', -180, 180);
+    if (!live) {
+      return { ...this._overheadSync(lat, lng, { timestamp, minElevationDeg, group, limit, heightM }), isLive: false, fallback: false };
+    }
+    return this.ensureLive('stations').then((meta) => ({
+      ...this._overheadSync(lat, lng, { timestamp, minElevationDeg, group, limit, heightM }),
+      ...meta,
+    }));
+  }
+
+  nextPasses(id, lat, lng, { hours = 24, start, minElevationDeg = 10, heightM = 0, live = false } = {}) {
+    lat = num(lat, 'lat', -90, 90); lng = num(lng, 'lng', -180, 180);
+    hours = num(hours, 'hours', 0.01, 240);
+    minElevationDeg = num(minElevationDeg, 'minElevationDeg', -90, 90);
+    if (!live) {
+      const s = this.resolve(id);
+      return attachArrayMeta(nextPasses(s.el, lat, lng, { hours, start, minElevationDeg, heightM }), { isLive: false, fallback: false }, 'passes');
+    }
+    return this.ensureLive('stations').then((meta) => {
+      const s = this.resolve(id);
+      return attachArrayMeta(nextPasses(s.el, lat, lng, { hours, start, minElevationDeg, heightM }), meta, 'passes');
+    });
   }
 
   ephemeris(lat, lng, timestamp) { return ephemeris(num(lat, 'lat', -90, 90), num(lng, 'lng', -180, 180), timestamp); }
 
   /** Seed (or live) Kp + solar wind, with optional observer aurora verdict. */
   async spaceWeather({ lat, lng, live = false } = {}) {
-    let kpSeries, solarWind, source = 'seed';
+    const hasLat = lat !== undefined && lat !== null;
+    const hasLng = lng !== undefined && lng !== null;
+    if (hasLat !== hasLng) throw new RangeError('both lat and lng are required when either is provided');
+    const validLat = hasLat ? num(lat, 'lat', -90, 90) : undefined;
+    const validLng = hasLng ? num(lng, 'lng', -180, 180) : undefined;
+
+    let kpSeries, solarWind, source = 'seed', isLive = false, fallback = false, liveError;
     const snap = this.seed.spaceWeather;
     if (live) {
-      const cached = this._live.get('sw');
-      if (cached && Date.now() - cached.at < Math.min(this.cacheMs, 15 * 60000)) ({ kpSeries, solarWind } = cached.v);
-      else {
-        kpSeries = await fetchKpIndex({ fetchImpl: this.fetchImpl });
-        solarWind = await fetchSolarWind({ fetchImpl: this.fetchImpl }).catch(() => snap.solarWind);
-        this._live.set('sw', { at: Date.now(), v: { kpSeries, solarWind } });
+      try {
+        const cached = this._live.get('sw');
+        if (cached && Date.now() - cached.at < Math.min(this.cacheMs, 5 * 60000)) ({ kpSeries, solarWind } = cached.v);
+        else {
+          kpSeries = await fetchKpIndex({ fetchImpl: this.fetchImpl });
+          solarWind = await fetchSolarWind({ fetchImpl: this.fetchImpl }).catch(() => snap.solarWind);
+          this._live.set('sw', { at: Date.now(), v: { kpSeries, solarWind } });
+        }
+        source = 'live';
+        isLive = true;
+      } catch (err) {
+        kpSeries = snap.kpSeries;
+        solarWind = snap.solarWind;
+        source = 'seed';
+        isLive = false;
+        fallback = true;
+        liveError = err?.message ?? String(err);
       }
-      source = 'live';
     } else {
       kpSeries = snap.kpSeries;
       solarWind = snap.solarWind;
@@ -189,26 +282,47 @@ export class SkyTelemetry {
     const kp = latest.kp;
     const result = {
       source,
+      isLive,
+      fallback,
+      ...(liveError ? { liveError } : {}),
       kp: { time: latest.time, value: kp, gScale: kpToGScale(kp), auroraBoundaryGeomagLatDeg: auroraBoundaryLatitude(kp) },
       kpMax24h: Math.max(...kpSeries.slice(-8).map((r) => r.kp)),
       kpSeries: kpSeries.slice(-24),
       solarWind,
       attribution: 'NOAA Space Weather Prediction Center',
     };
-    if (lat !== undefined && lng !== undefined && lat !== null && lng !== null) {
-      result.aurora = auroraVisibility(num(lat, 'lat', -90, 90), num(lng, 'lng', -180, 180), kp);
+    if (hasLat && hasLng) {
+      result.aurora = auroraVisibility(validLat, validLng, kp);
     }
     return result;
   }
 
   auroraOval(kp) { return auroraOval(num(kp, 'kp', 0, 9)); }
 
-  /** Replace/merge elements from a live CelesTrak group (cached >= 2 h per group). */
+  /** Replace/merge elements from a live CelesTrak group (cached >= cacheMs per group). */
   async refreshFromCelesTrak(group = 'stations', { as } = {}) {
     const key = `gp:${group}`;
     const cached = this._live.get(key);
     if (cached && Date.now() - cached.at < this.cacheMs) return { group, updated: 0, cached: true };
-    const rows = await fetchCelesTrakGP(group, { fetchImpl: this.fetchImpl });
+    const useDiskCache = this.fetchImpl === globalThis.fetch && this.cacheMs > 0;
+    const diskPath = useDiskCache ? join(tmpdir(), `open-sky-telemetry-gp-${group}.json`) : null;
+    let rows = null;
+    let fromDisk = false;
+    if (diskPath && existsSync(diskPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(diskPath, 'utf8'));
+        if (parsed && Array.isArray(parsed.rows) && Date.now() - parsed.at < this.cacheMs) {
+          rows = parsed.rows;
+          fromDisk = true;
+        }
+      } catch { /* ignore stale/corrupt temp cache */ }
+    }
+    if (!rows) {
+      rows = await fetchCelesTrakGP(group, { fetchImpl: this.fetchImpl });
+      if (diskPath) {
+        try { writeFileSync(diskPath, JSON.stringify({ at: Date.now(), rows })); } catch { /* ignore */ }
+      }
+    }
     let updated = 0;
     const localGroup = as ?? (group === 'visual' ? 'science' : group);
     for (const r of rows) {
@@ -216,7 +330,7 @@ export class SkyTelemetry {
       if (existing || localGroup === 'stations') { this._add(r, existing?.group ?? localGroup, 'celestrak-gp'); updated++; }
     }
     this._live.set(key, { at: Date.now() });
-    return { group, updated, cached: false };
+    return { group, updated, cached: fromDisk };
   }
 
   /** Load extra satellites from TLE text. */
