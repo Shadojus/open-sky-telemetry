@@ -1,5 +1,8 @@
 // @shadojus/open-sky-telemetry — public API. Zero dependencies.
+import dns from 'node:dns';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import zlib from 'node:zlib';
+try { dns.setDefaultResultOrder('ipv4first'); } catch { /* ignore */ }
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +17,19 @@ export * from './spaceweather.mjs';
 export const VERSION = '1.0.0';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const SEED_PATH = join(ROOT, 'data', 'seed.json');
+export const WORLD_SATELLITES_PATH = join(ROOT, 'data', 'satellites-world.json.gz');
 export const SOURCES_PATH = join(ROOT, 'data', 'SOURCES.json');
+
+let worldSatCache;
+export function loadWorldSatellites() {
+  if (worldSatCache) return worldSatCache;
+  if (existsSync(WORLD_SATELLITES_PATH)) {
+    worldSatCache = JSON.parse(zlib.gunzipSync(readFileSync(WORLD_SATELLITES_PATH)).toString('utf8'));
+    return worldSatCache;
+  }
+  const s = loadSeed();
+  return { count: s.satellites.length, satellites: s.satellites };
+}
 export const ALLOWED_HOSTS = Object.freeze(['celestrak.org', 'services.swpc.noaa.gov']);
 export const GROUPS = Object.freeze(['stations', 'science', 'weather', 'starlink']);
 export const CELESTRAK_GROUPS = Object.freeze(['stations', 'visual', 'weather', 'noaa', 'goes', 'resource', 'science', 'geo', 'active', 'starlink', 'oneweb', 'gnss', 'amateur', 'cubesat', 'last-30-days']);

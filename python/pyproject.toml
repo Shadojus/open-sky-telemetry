@@ -30,4 +30,4 @@ where = ["."]
 include = ["shadojus_sky_telemetry*"]
 
 [tool.setuptools.package-data]
-shadojus_sky_telemetry = ["data/*.json"]
+shadojus_sky_telemetry = ["data/*.json", "data/*.gz"]

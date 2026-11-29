@@ -1,6 +1,8 @@
 # `@shadojus/open-sky-telemetry`
 
-Zero-dependency orbital satellite passes, space weather / aurora visibility, and deterministic offline Sun & Moon ephemeris — shipped as a Node.js ESM library (with browser-safe core modules and TypeScript declarations), OpenAPI 3.1 REST server, CLI, Model Context Protocol (`2024-11-05`) stdio server, pure-stdlib Python 3.9+ package (`shadojus-sky-telemetry`), and static Dark-Instrument GitHub Pages visualizer.
+Zero-dependency orbital satellite passes, space weather / aurora visibility, and deterministic offline Sun & Moon ephemeris — shipped as a Node.js ESM library (with browser-safe core modules and TypeScript declarations), OpenAPI 3.1 REST server, CLI, Model Context Protocol (`2024-11-05`) stdio server, pure-stdlib Python 3.9+ package (`shadojus-sky-telemetry`), and static Dark-Instrument visualizer.
+
+**Live Tool:** <https://open-sky-telemetry.shadojus.com> (part of [shadojus.com/open](https://shadojus.com/open)).
 
 ---
 
