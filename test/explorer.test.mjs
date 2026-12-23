@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { unwrap, linePath, areaPath, circleRing, footprintDeg, clampView, zoomAt } from '../docs/mapgeo.mjs';
 import { auroraOval } from '../docs/lib/spaceweather.mjs';
-import { groundTrack } from '../docs/lib/orbit.mjs';
+import { groundTrack, lookAngles, nextPasses } from '../docs/lib/orbit.mjs';
+import { visibleWindow, nextDark, parseForecast, peakKp } from '../docs/visibility.mjs';
 
 const subpaths = (d) => d.split('M').slice(1).map((s) => s.replace('Z', '').split('L').map((p) => p.split(' ').map(Number)));
 const maxStep = (d) => Math.max(...subpaths(d).flatMap((s) => s.slice(1).map((p, i) => Math.abs(p[0] - s[i][0]))));
@@ -52,4 +53,31 @@ test('explorer: page policy allows only its own files and the two documented ups
   assert.match(csp, /connect-src 'self' https:\/\/celestrak\.org https:\/\/services\.swpc\.noaa\.gov(;|$)/);
   assert.doesNotMatch(csp, /unsafe/);
   assert.doesNotMatch(html, /<script(?![^>]*src=)|\son\w+=|style="/);
+});
+
+test('explorer: a pass only counts as visible while the satellite is lit, high enough and the sky is dark', () => {
+  const seed = JSON.parse(readFileSync(new URL('../docs/data/seed.json', import.meta.url), 'utf8'));
+  const { omm } = seed.satellites.find((s) => s.noradId === 25544);
+  const passes = nextPasses(omm, 48, 11, { start: Date.parse(omm.EPOCH + 'Z'), hours: 240 });
+  let seen = 0;
+  for (const p of passes) {
+    const w = visibleWindow(omm, 48, 11, p);
+    if (!w.start) { assert.match(w.reason, /^(daylight|shadow)$/); continue; }
+    seen++;
+    for (const t of [w.start, w.end]) { const la = lookAngles(omm, 48, 11, t); assert.ok(la.sunlit && la.elevationDeg >= 10); }
+  }
+  assert.ok(seen > 0);
+  assert.equal(visibleWindow(omm, 48, 11, passes[0], false).reason, 'faint');
+});
+
+test('explorer: aurora uses the highest Kp forecast for the dark hours', () => {
+  const t0 = Date.parse('2026-12-23T12:00:00Z');
+  const dark = nextDark(52.5, 13.4, t0);
+  assert.ok(dark.from > t0 && dark.to > dark.from);
+  assert.equal(nextDark(69.6, 19, Date.parse('2026-06-21T12:00:00Z')), null);
+  const fc = parseForecast([['time_tag', 'kp', 'observed'], ['2026-12-23 12:00:00', '8', 'estimated'], ['2026-12-23 21:00:00', '5', 'predicted'], ['2026-12-24 00:00:00', '3', 'predicted']]);
+  assert.equal(fc.length, 3);
+  assert.equal(peakKp(fc, dark).kp, 5);
+  assert.equal(peakKp([], dark), null);
+  assert.equal(parseForecast([{ time_tag: '2026-12-23T21:00:00', kp: 4.33 }])[0].kp, 4.33);
 });

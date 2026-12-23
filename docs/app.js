@@ -2,6 +2,7 @@ import { satellitePosition, groundTrack, nextPasses, lookAngles } from './lib/or
 import { terminator, ephemeris } from './lib/ephemeris.mjs';
 import { auroraOval, geomagneticToGeographic, kpToGScale, auroraVisibility, parseKpRows } from './lib/spaceweather.mjs';
 import { linePath, areaPath, circleRing, footprintDeg, clampView, zoomAt } from './mapgeo.mjs';
+import { BRIGHT, STATIONS, visibleWindow, nextDark, parseForecast, peakKp } from './visibility.mjs';
 
 const $ = (id) => document.getElementById(id);
 const NS = 'http://www.w3.org/2000/svg';
@@ -10,7 +11,7 @@ const MIN = 60000;
 const STALE_DAYS = 7;
 
 const state = {
-  sats: [], kp: 3, kpTime: null, selected: null, group: 'all',
+  sats: [], kp: 3, kpTime: null, forecast: [], selected: null, group: 'all',
   lat: 48.14, lng: 11.58, offsetMs: 0, playing: false, live: true,
   passes: [], passKey: '', passT: 0,
 };
@@ -102,7 +103,7 @@ function renderTerminator(t) {
     let d = pts.map(([lat, lng], i) => (i ? 'L' : 'M') + X(lng).toFixed(2) + ' ' + Y(lat).toFixed(2)).join('');
     d += `L${X(pts[pts.length - 1][1])} ${poleY}L${X(pts[0][1])} ${poleY}Z`;
     el('path', { d, fill: '#000', 'fill-opacity': op }, layers.night);
-if (alt === 0) el('path', { d: linePath(pts), fill: 'none', stroke: '#6f93b8', 'stroke-width': 1, 'stroke-opacity': 0.7, 'vector-effect': 'non-scaling-stroke' }, layers.night);
+    if (alt === 0) el('path', { d: linePath(pts), fill: 'none', stroke: '#6f93b8', 'stroke-width': 1, 'stroke-opacity': 0.7, 'vector-effect': 'non-scaling-stroke' }, layers.night);
     if (alt === 0) state.subsolar = tm.subsolar;
   }
 }
@@ -243,7 +244,7 @@ function renderObserver(t) {
   const g = sun.goldenHour || {};
   const gh = (o) => (o && o.start ? `${fmtT(o.start)}–${fmtT(o.end)}` : '--');
   $('obsInfo').innerHTML = dl([
-    ['Light', e.lightPhase], ['Sun alt/az', `${num(sun.altitudeDeg)}° / ${num(sun.azimuthDeg)}°`],
+    ['Times', 'UTC'], ['Light', e.lightPhase], ['Sun alt/az', `${num(sun.altitudeDeg)}° / ${num(sun.azimuthDeg)}°`],
     ['Sunrise', fmtT(sun.sunrise)], ['Sunset', fmtT(sun.sunset)],
     ['Civil', `${fmtT(sun.civilDawn)} / ${fmtT(sun.civilDusk)}`],
     ['Nautical', `${fmtT(sun.nauticalDawn)} / ${fmtT(sun.nauticalDusk)}`],
@@ -294,13 +295,41 @@ function renderAuroraRadar() {
   const g = el('text', { x: 0, y: 16, 'text-anchor': 'middle', fill: '#ffb22e', 'font-size': 8, 'font-family': 'monospace' }, svg);
   g.textContent = kpToGScale(kp) || 'below G1';
   $('kpTxt').textContent = `Kp ${num(kp, 1)} · ${kpToGScale(kp) || 'no storm'} · ${state.kpTime ? String(state.kpTime).slice(0, 16).replace('T', ' ') : ''}`;
-  const v = auroraVisibility(state.lat, state.lng, kp);
+  // What counts for the observer is the Kp while it is dark there, not the current daytime value.
+  const dark = nextDark(state.lat, state.lng, Date.now());
+  const peak = peakKp(state.forecast, dark);
+  const v = auroraVisibility(state.lat, state.lng, peak ? peak.kp : kp);
   const vt = $('aurVerdict');
-  vt.textContent = `Observer: ${v.likelihood} (geomag lat ${num(v.geomagLat)}°, boundary ${num(v.boundaryGeomagLatDeg)}°, margin ${num(v.marginDeg)}°)`;
+  if (!dark) {
+    vt.textContent = 'Observer: none, the sky does not get dark here in the next 24 h.';
+    vt.className = 'verdict mono no';
+    return;
+  }
+  const hm = (ms) => new Date(ms).toISOString().slice(11, 16);
+  const basis = `dark ${hm(dark.from)}–${hm(dark.to)} UTC, ${peak ? `forecast peak Kp ${num(peak.kp, 1)}` : `current Kp ${num(kp, 1)}`}`;
+  vt.textContent = `Observer: ${v.likelihood} · ${basis} (geomag lat ${num(v.geomagLat)}°, boundary ${num(v.boundaryGeomagLatDeg)}°, margin ${num(v.marginDeg)}°)`;
   vt.className = 'verdict mono' + (v.likelihood === 'unlikely' || v.likelihood === 'none' ? ' no' : '');
 }
 
 /* ---------- passes ---------- */
+/** Bright itself, or docked to a bright station (same place in the sky). */
+function isBright(s, t) {
+  if (BRIGHT.has(s.noradId)) return true;
+  if (s.group !== 'stations') return false;
+  try {
+    const p = satellitePosition(s.omm, t);
+    return STATIONS.some((id) => {
+      const h = state.sats.find((x) => x.noradId === id);
+      const q = h && satellitePosition(h.omm, t);
+      return q && Math.abs(p.lat - q.lat) < 1 && Math.abs(p.lng - q.lng) < 1.5 && Math.abs(p.altitudeKm - q.altitudeKm) < 20;
+    });
+  } catch { return false; }
+}
+const WHY = { faint: 'too faint', daylight: 'daylight', shadow: 'in shadow' };
+function visText(w) {
+  const f = (ms) => new Date(ms).toISOString().slice(11, 16);
+  return w.reason ? WHY[w.reason] : f(w.start) === f(w.end) ? f(w.start) : `${f(w.start)}–${f(w.end)}`;
+}
 let passTimer = 0;
 function schedulePasses(force) {
   const s = state.selected;
@@ -311,7 +340,11 @@ function schedulePasses(force) {
   passTimer = setTimeout(() => {
     state.passKey = key;
     state.passT = now();
-    try { state.passes = nextPasses(s.omm, state.lat, state.lng, { start: state.passT, hours: 24 }); } catch { state.passes = []; }
+    try {
+      state.passes = nextPasses(s.omm, state.lat, state.lng, { start: state.passT, hours: 24 });
+      const bright = isBright(s, state.passT);
+      for (const p of state.passes) p.window = visibleWindow(s.omm, state.lat, state.lng, p, bright);
+    } catch { state.passes = []; }
     renderPasses();
   }, 250);
 }
@@ -320,7 +353,7 @@ function renderPasses() {
   const s = state.selected;
   $('passInfo').textContent = s ? `${s.name} @ ${num(state.lat, 2)}°, ${num(state.lng, 2)}° · min el 10°` : '';
   tb.innerHTML = state.passes.length
-    ? state.passes.map((p) => `<tr><td>${String(p.aos).slice(5, 10)} ${fmtT(p.aos)}</td><td>${fmtT(p.tca)}</td><td>${fmtT(p.los)}</td><td>${num(p.maxElevationDeg)}°</td><td>${num(p.aosAzimuthDeg, 0)}°</td><td>${num(p.losAzimuthDeg, 0)}°</td><td class="${p.visible ? 'y' : ''}">${p.visible ? 'yes' : 'no'}</td></tr>`).join('')
+    ? state.passes.map((p) => `<tr><td>${String(p.aos).slice(5, 10)} ${fmtT(p.aos)}</td><td>${fmtT(p.tca)}</td><td>${fmtT(p.los)}</td><td>${num(p.maxElevationDeg)}°</td><td>${num(p.aosAzimuthDeg, 0)}°</td><td>${num(p.losAzimuthDeg, 0)}°</td><td class="${p.window && p.window.start ? 'y' : ''}">${p.window ? visText(p.window) : '--'}</td></tr>`).join('')
     : '<tr><td colspan="7" class="dim">No passes above 10° in the next 24 h.</td></tr>';
 }
 
@@ -429,17 +462,23 @@ async function goLive() {
   if (!state.liveDone) setLiveStatus('LOADING');
   const jobs = GP_SOURCES.map(loadGroup);
   if (state.group === 'starlink') jobs.push(loadStarlink());
-  const [kp, ...gp] = await Promise.allSettled([
+  const [kp, fc, ...gp] = await Promise.allSettled([
     cached('kp', KP_TTL, async () => {
       const rows = parseKpRows(await getJSON('https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json'));
       const last = rows[rows.length - 1];
       if (!last || !Number.isFinite(last.kp)) throw new Error('no Kp');
       return { kp: last.kp, time: last.time };
     }),
+    cached('kpf', KP_TTL * 6, async () => {
+      const rows = parseForecast(await getJSON('https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json'));
+      if (!rows.length) throw new Error('no forecast');
+      return rows;
+    }),
     ...jobs,
   ]);
   if (!state.live || run !== liveRun) return;
   if (kp.status === 'fulfilled') { state.kp = kp.value.kp; state.kpTime = kp.value.time; }
+  if (fc.status === 'fulfilled') state.forecast = fc.value;
   let n = 0;
   for (const g of gp) if (g.status === 'fulfilled') n += applyGP(g.value);
   state.liveDone = true;
@@ -453,6 +492,7 @@ async function goLive() {
 function goSeed() {
   liveRun++;
   for (const s of state.sats) s.omm = s.seedOmm;
+  state.forecast = [];
   if (state.seedKp) { state.kp = Number(state.seedKp.value); state.kpTime = state.seedKp.time; }
   state.liveDone = true;
   setLiveStatus('OFFLINE SNAPSHOT');
