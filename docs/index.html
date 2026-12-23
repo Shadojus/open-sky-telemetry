@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://celestrak.org https://services.swpc.noaa.gov; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
 <meta name="description" content="Open Sky Telemetry: orbital ground tracks, day/night terminator, aurora oval and satellite passes. Static, zero-dependency.">
 <title>Open Sky Telemetry</title>
 <link rel="stylesheet" href="style.css">
@@ -26,8 +28,8 @@
   </div>
   <div class="group" role="group" aria-label="Satellite group filter" id="filters"></div>
   <div class="group">
-    <label class="chk"><input id="live" type="checkbox"> Live data</label>
-    <span id="liveStatus" class="tag" role="status">SEED</span>
+    <label class="chk"><input id="live" type="checkbox" checked> Live data</label>
+    <span id="liveStatus" class="tag" role="status">LOADING</span>
   </div>
 </section>
 <p id="warn" class="warn" role="alert" hidden></p>
@@ -35,11 +37,20 @@
 <main class="grid">
   <section class="panel wide" aria-label="Ground track map">
     <div class="ph"><h2>Ground track</h2><span id="mapInfo" class="mono dim"></span></div>
-    <svg id="map" viewBox="0 0 360 180" role="img" aria-label="World map with satellite positions, day/night terminator and aurora ovals. Click to set the observer location." tabindex="0"></svg>
+    <div class="mapbox">
+      <svg id="map" viewBox="0 0 360 180" preserveAspectRatio="none" role="application" aria-label="World map with satellite positions, day and night, and aurora ovals. Arrow keys pan, plus and minus zoom, 0 resets. Click to set the observer location or pick a satellite." tabindex="0"></svg>
+      <div class="zoom" role="group" aria-label="Map view">
+        <button id="btnIn" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+        <button id="btnOut" type="button" aria-label="Zoom out" title="Zoom out">&minus;</button>
+        <button id="btnSat" type="button" aria-label="Center selected satellite" title="Center selected satellite">&#9678;</button>
+        <button id="btnWorld" type="button" aria-label="Reset map view" title="Reset map view">&#8634;</button>
+      </div>
+    </div>
+    <p class="hint">Click a satellite to follow it, or anywhere else to move the observer. Drag to pan; use the buttons, pinch or Ctrl + scroll to zoom.</p>
     <div class="legend mono">
       <span><i class="sw sun"></i>sunlit</span><span><i class="sw ecl"></i>eclipsed</span>
       <span><i class="sw sel"></i>selected</span><span><i class="sw obs"></i>observer</span>
-      <span><i class="sw aur"></i>aurora oval</span><span><i class="sw twi"></i>twilight civil/naut/astro</span>
+      <span><i class="sw foot"></i>sees the satellite</span><span><i class="sw aur"></i>aurora oval</span><span><i class="sw old"></i>old elements (&gt; 7 d)</span>
     </div>
   </section>
 
@@ -58,6 +69,7 @@
       <label>Lng <input id="lng" type="number" step="0.01" min="-180" max="180" value="11.58"></label>
       <button id="btnGeo" type="button">Use my location</button>
     </div>
+    <p id="geoMsg" class="hint" role="status"></p>
     <dl id="obsInfo" class="readout"></dl>
     <div class="moonrow"><svg id="moon" viewBox="-30 -30 60 60" role="img" aria-label="Moon phase"></svg><div id="moonTxt" class="mono"></div></div>
   </section>
@@ -79,7 +91,7 @@
 
 <footer>
   <p>Orbital elements: CelesTrak; space weather: NOAA SWPC. Land outline: Natural Earth 110m (public domain). Licensed MIT. · <a href="https://open-sky-telemetry.shadojus.com" target="_blank" rel="noopener noreferrer">open-sky-telemetry.shadojus.com</a> · <a href="https://shadojus.com/open" target="_blank" rel="noopener noreferrer">shadojus.com/open</a></p>
-  <p class="dim">Positions are SGP4-class approximations for education; not for navigation or safety use.</p>
+  <p class="dim">Positions come from an analytical Kepler + J2 model and are approximate, for education; not for navigation or safety use.</p>
 </footer>
 <script type="module" src="app.js"></script>
 </body>
