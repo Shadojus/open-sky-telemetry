@@ -3,6 +3,7 @@
 Zero-dependency orbital satellite passes, space weather / aurora visibility, and deterministic offline Sun & Moon ephemeris — shipped as a Node.js ESM library (with browser-safe core modules and TypeScript declarations), OpenAPI 3.1 REST server, CLI, Model Context Protocol (`2024-11-05`) stdio server, pure-stdlib Python 3.9+ package (`shadojus-sky-telemetry`), and static Dark-Instrument visualizer.
 
 **Live Tool:** <https://open-sky-telemetry.shadojus.com> (part of [shadojus.com/open](https://shadojus.com/open)).
+The static explorer in `docs/` runs at <https://shadojus.github.io/open-sky-telemetry/>. It loads CelesTrak and NOAA SWPC data directly in the browser, caches orbital elements for two hours, and falls back to the bundled snapshot.
 
 ---
 
@@ -132,7 +133,7 @@ print(sky.next_passes("ISS", 52.52, 13.405, start="2026-11-28T12:00:00Z", hours=
 ## Development & Tests
 
 ```bash
-# Node.js contract suite (28 tests: ephemeris, TLE/OMM, SGP4 error bound, aurora, HTTP, CLI, MCP)
+# Node.js contract suite (ephemeris, TLE/OMM, SGP4 error bound, aurora, HTTP, CLI, MCP, explorer map geometry)
 npm test
 
 # Python stdlib test suite + Node parity check
