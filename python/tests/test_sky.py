@@ -364,6 +364,23 @@ class TestEphemerisHelpers(unittest.TestCase):
 
 
 class TestNetworkSafety(unittest.TestCase):
+    def test_redirects_are_refused(self):
+        """A redirect must not carry a request off the host allow-list."""
+        from shadojus_sky_telemetry import client
+
+        self.assertTrue(any(isinstance(h, client._NoRedirect) for h in client._opener.handlers))
+        self.assertIsNone(client._NoRedirect().redirect_request(None, None, 302, "", {}, "https://example.com/"))
+
+    def test_oversized_timestamp_and_control_characters(self):
+        """Absurd timestamps are rejected; upstream names lose control characters."""
+        from shadojus_sky_telemetry.ephemeris import to_millis
+        from shadojus_sky_telemetry.orbit import _clean_text
+
+        with self.assertRaises(ValueError):
+            to_millis("1" + "0" * 22)
+        self.assertEqual(_clean_text("\x1b[31mISS\x07\u202e\n", 64), "[31mISS")
+        self.assertEqual(len(_clean_text("x" * 500, 64)), 64)
+
     def test_host_allowlist_rejection(self):
         """assert_allowed_url must refuse non-allowlisted hosts, non-https, and credentialed URLs."""
         with self.assertRaises(ValueError):

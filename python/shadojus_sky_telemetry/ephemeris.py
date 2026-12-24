@@ -79,6 +79,13 @@ def cosd(x: float) -> float:
 
 def to_millis(t: Any = None) -> float:
     """Parse ms | datetime | ISO string | None(now) into epoch milliseconds."""
+    ms = _parse_millis(t)
+    if not abs(ms) <= 8.64e15:
+        raise ValueError("timestamp out of range")
+    return ms
+
+
+def _parse_millis(t: Any = None) -> float:
     if t is None or t == "":
         return time.time() * 1000.0
     if isinstance(t, (int, float)):

@@ -125,6 +125,16 @@ def assert_allowed_url(url: str) -> str:
     return url
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: they would leave the host allow-list."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
 def fetch_json(url: str, *, timeout_sec: float = 15.0, max_bytes: int = 8_000_000) -> Any:
     """Allow-listed JSON GET with timeout + size cap."""
     safe_url = assert_allowed_url(url)
@@ -135,8 +145,8 @@ def fetch_json(url: str, *, timeout_sec: float = 15.0, max_bytes: int = 8_000_00
             "User-Agent": f"open-sky-telemetry/{VERSION}",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        content = resp.read()
+    with _opener.open(req, timeout=timeout_sec) as resp:
+        content = resp.read(max_bytes + 1)
         if len(content) > max_bytes:
             raise ValueError("upstream payload too large")
         return json.loads(content.decode("utf-8"))

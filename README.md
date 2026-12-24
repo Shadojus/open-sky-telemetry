@@ -87,7 +87,7 @@ node src/cli.mjs serve --port 8787
 | `GET /v1/space-weather?lat=69.65&lng=18.96&oval=1` | Planetary `Kp`, `G`-scale, solar wind, aurora verdict & oval |
 | `GET /v1/sources` | Upstream operator attribution, licences, and HTTPS allow-list |
 
-Includes weak/strong SHA-1 `ETag` (`304 Not Modified`), CORS headers, and per-IP / IPv6-`/64` fixed-window rate limiting (`429` with `Retry-After`).
+Includes weak/strong SHA-1 `ETag` (`304 Not Modified`), CORS headers, and per-IP / IPv6-`/64` fixed-window rate limiting (`429` with `Retry-After`); pass prediction counts one extra unit per started 24 h of `hours`.
 
 ### MCP Server (`2024-11-05` over stdio)
 

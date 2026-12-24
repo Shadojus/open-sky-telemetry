@@ -581,3 +581,60 @@ test('remediation regressions: live refresh across SDK/REST/MCP/CLI, CLI coords 
   assert.equal(posJsonFirst.status, 0, posJsonFirst.stderr);
   assert.equal(JSON.parse(posJsonFirst.stdout).noradId, 25544);
 });
+
+// ---------------- hardening ----------------
+test('timestamps outside the Date range are rejected before any computation', () => {
+  for (const t of ['10000000000000000000000', '1'.repeat(400), 8.64e15 + 2, -1e300]) {
+    assert.throws(() => sky.toMillis(t), RangeError, String(t).slice(0, 20));
+    assert.throws(() => new sky.SkyTelemetry().nextPasses(25544, 48, 11, { start: t }), RangeError);
+  }
+});
+
+test('upstream names lose control characters and are capped', () => {
+  const el = sky.normalizeElements({ ...omm(25544), OBJECT_NAME: `\u001b[31mISS\u0007\u202e\n(ZARYA)${'x'.repeat(500)}`, OBJECT_ID: '1998-067A\u001b' });
+  assert.match(el.name, /^\[31mISS\(ZARYA\)x+$/);
+  assert.equal(el.name.length, 64);
+  assert.equal(el.intlDesignator, '1998-067A');
+});
+
+test('fetchJson stops reading an oversized body and never follows redirects', async () => {
+  let pulled = 0, init;
+  const endless = async (_url, i) => {
+    init = i;
+    return new Response(new ReadableStream({ pull(c) { pulled++; c.enqueue(new Uint8Array(1024)); } }), { status: 200 });
+  };
+  await assert.rejects(sky.fetchJson('https://celestrak.org/x', { fetchImpl: endless, maxBytes: 10_000 }), /too large/);
+  assert.ok(pulled < 20, `pulled ${pulled} chunks`);
+  assert.equal(init.redirect, 'error');
+});
+
+test('live refresh: concurrent callers share one upstream request, failures are not hammered', async () => {
+  let hits = 0;
+  const ok = new sky.SkyTelemetry({ fetchImpl: async () => { hits++; return new Response(JSON.stringify([omm(25544)]), { status: 200 }); } });
+  const metas = await Promise.all(Array.from({ length: 20 }, () => ok.ensureLive('stations')));
+  assert.ok(metas.every((m) => m.isLive));
+  assert.equal(hits, 1);
+
+  let fails = 0;
+  const down = new sky.SkyTelemetry({ fetchImpl: async () => { fails++; throw new Error('network down'); } });
+  for (let i = 0; i < 10; i++) assert.equal((await down.ensureLive('stations')).fallback, true);
+  assert.equal(fails, 1);
+});
+
+test('rate limiter: pass windows cost more, tracked clients are bounded', async () => {
+  const limiter = new RateLimiter({ limit: 5, maxKeys: 100 });
+  for (let i = 0; i < 1000; i++) limiter.take(`10.0.${i >> 8}.${i & 255}`);
+  assert.ok(limiter.hits.size <= 100);
+  await withServer({ limiter: new RateLimiter({ limit: 12 }) }, async (base) => {
+    const url = `${base}/v1/satellites?id=25544&lat=48&lng=11&passes=1&hours=240`;
+    assert.equal((await fetch(url)).status, 200);
+    assert.equal((await fetch(url)).status, 429);
+  });
+});
+
+test('workflows pin every action to a commit', () => {
+  for (const wf of ['ci.yml', 'pages.yml']) {
+    const uses = readFileSync(join(ROOT, '.github/workflows', wf), 'utf8').match(/uses: .*/g);
+    for (const u of uses) assert.match(u, /@[0-9a-f]{40}( |$)/, u);
+  }
+});
