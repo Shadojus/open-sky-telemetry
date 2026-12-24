@@ -1,8 +1,7 @@
 # Security
 
-Please report vulnerabilities privately through
-[GitHub private vulnerability reporting](https://github.com/Shadojus/open-sky-telemetry/security/advisories/new),
-not in a public issue. Only the latest version on `main` is supported.
+Please report vulnerabilities privately through the contact form on
+[shadojus.com](https://shadojus.com/#kontakt), not in a public issue. Only the latest version on `main` is supported.
 
 ## What this project can and cannot reach
 
