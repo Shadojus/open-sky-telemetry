@@ -745,6 +745,7 @@ test('CLI: the JSON shape does not depend on --live', () => {
   assert.ok(world.count > 100);
   assert.equal(run('satellites', '--catalog', 'galaxy').status, 2);
   assert.match(run('passes', 'METEOSAT-11', '52.52,13.405', '--time', T).stdout, /geostationary/);
+  assert.deepEqual(JSON.parse(run('passes', 'ISS', '--lat', '52.52', '--lon', '13.405', '--time', T, '--json').stdout), passes, '--lon is accepted like --lng');
 });
 
 test('HTTP: conditional requests, uncached errors, pass elevation and a complete OpenAPI document', async () => {

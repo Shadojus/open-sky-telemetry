@@ -22,6 +22,7 @@ Options:
   --live             refresh from CelesTrak / NOAA SWPC (elements cached 2 h, space weather 5 min;
                      falls back to the bundled snapshot when the source cannot be reached)
   --catalog world    use the larger bundled catalogue (about 530 satellites) instead of the curated 42
+  --lon              accepted in place of --lng
   --help, --version`;
 
 const BOOL_FLAGS = new Set(['json', 'live', 'help', 'version', 'mcp']);
@@ -62,6 +63,7 @@ const n = (v, name) => {
 };
 
 function parseCoords(opt, restPos, optional = false) {
+  if (opt.lng === undefined && opt.lon !== undefined) opt.lng = opt.lon; // the sibling open-* tools say --lon
   if (opt.lat !== undefined || opt.lng !== undefined) {
     return [n(opt.lat, 'lat'), n(opt.lng, 'lng')];
   }

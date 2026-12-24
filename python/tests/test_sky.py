@@ -589,6 +589,7 @@ class TestCLISubprocessSmoke(unittest.TestCase):
             ["passes", "METEOSAT-11", "52.52,13.405", "--time", t, "--json"],
             ["overhead", "52.52,13.405", "--time", t, "--json"],
             ["position", "hubble", "--time", t, "--json"],
+            ["ephemeris", "--lat", "-33.87", "--lon", "151.21", "--time", t, "--json"],
             ["space-weather", "69.65,18.96", "--json"],
         ):
             py = json.loads(self._run_cli(*args))
