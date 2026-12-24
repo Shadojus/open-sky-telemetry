@@ -26,13 +26,18 @@ const cosd = (x) => Math.cos(x * RAD);
 
 /** Parse ms | Date | ISO string | undefined(now) into epoch milliseconds. */
 export function toMillis(t) {
+  const ms = parseMillis(t);
+  if (!(Math.abs(ms) <= 8.64e15)) throw new RangeError('timestamp out of range');
+  return ms;
+}
+function parseMillis(t) {
   if (t === undefined || t === null || t === '') return Date.now();
   if (t instanceof Date) return t.getTime();
   if (typeof t === 'number') {
     if (!Number.isFinite(t)) throw new RangeError('timestamp must be finite');
     return t < 1e11 ? t * 1000 : t; // accept unix seconds
   }
-  if (typeof t === 'string' && /^-?\d+(\.\d+)?$/.test(t.trim())) return toMillis(Number(t));
+  if (typeof t === 'string' && /^-?\d+(\.\d+)?$/.test(t.trim())) return parseMillis(Number(t));
   const ms = Date.parse(t);
   if (Number.isNaN(ms)) throw new RangeError(`invalid timestamp: ${t}`);
   return ms;

@@ -7,6 +7,7 @@ Python 3.9 stdlib only.
 from datetime import datetime, timezone, timedelta
 import math
 import re
+import unicodedata
 from typing import Any, Dict, List, Optional, Union
 
 from .ephemeris import (
@@ -155,6 +156,11 @@ def _parse_epoch(e: Any) -> float:
     return to_millis(s)
 
 
+def _clean_text(v: Any, limit: int) -> str:
+    """Drop control/format characters and cap the length: upstream text may reach terminals and logs."""
+    return "".join(c for c in str(v) if unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp")).strip()[:limit]
+
+
 def normalize_elements(omm: Dict[str, Any]) -> Dict[str, Any]:
     """Normalise a GP/OMM JSON record into internal elements with precomputed secular rates."""
     if not isinstance(omm, dict):
@@ -200,11 +206,11 @@ def normalize_elements(omm: Dict[str, Any]) -> Dict[str, Any]:
     argp_dot = 0.75 * n_mean * f * (5.0 * cosi * cosi - 1.0)
     m_dot = n_mean * (1.0 + 0.75 * f * beta0 * (3.0 * cosi * cosi - 1.0))
 
-    name = str(omm.get("OBJECT_NAME") or f"NORAD {norad_id}").strip()
+    name = _clean_text(omm.get("OBJECT_NAME") or f"NORAD {norad_id}", 64)
     return {
         "noradId": norad_id,
         "name": name,
-        "intlDesignator": omm.get("OBJECT_ID") or None,
+        "intlDesignator": _clean_text(omm["OBJECT_ID"], 16) if omm.get("OBJECT_ID") else None,
         "epochMs": epoch_ms,
         "epoch": _to_iso_ms(epoch_ms),
         "meanMotionRevPerDay": n0,

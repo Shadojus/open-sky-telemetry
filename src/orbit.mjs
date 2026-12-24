@@ -103,6 +103,9 @@ function parseEpoch(e) {
   return Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(s) ? s : `${s}Z`);
 }
 
+/** Upstream text may reach terminals, logs and MCP clients: drop control/format characters, cap the length. */
+const cleanText = (v, max) => String(v).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').trim().slice(0, max);
+
 /**
  * Normalise a GP/OMM JSON record (CelesTrak FORMAT=json keys) into internal
  * elements with precomputed secular rates.
@@ -140,8 +143,8 @@ export function normalizeElements(omm) {
 
   return {
     noradId,
-    name: String(omm.OBJECT_NAME ?? `NORAD ${noradId}`).trim(),
-    intlDesignator: omm.OBJECT_ID ?? null,
+    name: cleanText(omm.OBJECT_NAME ?? `NORAD ${noradId}`, 64),
+    intlDesignator: omm.OBJECT_ID == null ? null : cleanText(omm.OBJECT_ID, 16),
     epochMs,
     epoch: new Date(epochMs).toISOString(),
     meanMotionRevPerDay: n0,

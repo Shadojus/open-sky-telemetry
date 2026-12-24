@@ -48,7 +48,7 @@ export const OPENAPI = {
 
 /** Fixed-window limiter keyed by IPv4 address or IPv6 /64. */
 export class RateLimiter {
-  constructor({ limit = 120, windowMs = 60000 } = {}) { this.limit = limit; this.windowMs = windowMs; this.hits = new Map(); }
+  constructor({ limit = 120, windowMs = 60000, maxKeys = 50000 } = {}) { this.limit = limit; this.windowMs = windowMs; this.maxKeys = maxKeys; this.hits = new Map(); }
   static key(ip = '') {
     const a = ip.replace(/^::ffff:/, '');
     if (!a.includes(':')) return a;
@@ -58,12 +58,15 @@ export class RateLimiter {
     const full = [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), ...tail];
     return `${full.slice(0, 4).map((h) => h.toLowerCase().padStart(4, '0')).join(':')}::/64`;
   }
-  take(ip, now = Date.now()) {
+  take(ip, now = Date.now(), cost = 1) {
     const k = RateLimiter.key(ip);
     let e = this.hits.get(k);
     if (!e || now - e.start >= this.windowMs) { e = { start: now, n: 0 }; this.hits.set(k, e); }
-    e.n++;
-    if (this.hits.size > 50000) for (const [kk, v] of this.hits) if (now - v.start >= this.windowMs) this.hits.delete(kk);
+    e.n += cost;
+    if (this.hits.size > this.maxKeys) {
+      for (const [kk, v] of this.hits) if (now - v.start >= this.windowMs) this.hits.delete(kk);
+      for (const kk of this.hits.keys()) { if (this.hits.size <= this.maxKeys) break; if (kk !== k) this.hits.delete(kk); }
+    }
     return { allowed: e.n <= this.limit, remaining: Math.max(0, this.limit - e.n), resetMs: e.start + this.windowMs - now };
   }
 }
@@ -85,6 +88,13 @@ const optNum = (sp, k, def, { min = -Infinity, max = Infinity, int = false } = {
     throw new RangeError(`${k} must be a ${int ? 'integer' : 'number'} in [${min}, ${max}]`);
   }
   return x;
+};
+
+/** Pass prediction is the only expensive route: one extra unit per started 24 h of the window. */
+const requestCost = (path, sp) => {
+  if (path !== '/v1/satellites' || !bool(sp.get('passes'))) return 1;
+  const hours = Number(sp.get('hours') ?? 24);
+  return hours > 0 && hours <= 240 ? 1 + Math.ceil(hours / 24) : 1;
 };
 
 export function createApp({ sky = new SkyTelemetry(), limiter = new RateLimiter(), now } = {}) {
@@ -144,10 +154,11 @@ export function createApp({ sky = new SkyTelemetry(), limiter = new RateLimiter(
     try {
       if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, HEAD, OPTIONS', 'access-control-allow-headers': 'content-type, if-none-match' }); return res.end(); }
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(405, { error: 'method not allowed' }, { allow: 'GET, HEAD, OPTIONS' });
-      const rl = limiter.take(req.socket?.remoteAddress ?? '');
-      if (!rl.allowed) return send(429, { error: 'rate limit exceeded' }, { 'retry-after': String(Math.ceil(rl.resetMs / 1000)) });
-      const url = new URL(req.url, 'http://localhost');
-      const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, '') : url.pathname;
+      const url = URL.canParse(req.url, 'http://localhost') ? new URL(req.url, 'http://localhost') : null;
+      const path = url && url.pathname.length > 1 ? url.pathname.replace(/\/+$/, '') : url?.pathname;
+      const rl = limiter.take(req.socket?.remoteAddress ?? '', undefined, url ? requestCost(path, url.searchParams) : 1);
+      if (!rl.allowed) return send(429, { error: 'rate limit exceeded' }, { 'retry-after': String(Math.ceil(rl.resetMs / 1000)), 'cache-control': 'no-store' });
+      if (!url) return send(400, { error: 'invalid request target' });
       if (path === '/') return send(200, { name: 'open-sky-telemetry', version: VERSION, docs: '/openapi.json', endpoints: Object.keys(routes) });
       const route = routes[path];
       if (!route) return send(404, { error: `no route ${path}` });
@@ -162,7 +173,8 @@ export function createApp({ sky = new SkyTelemetry(), limiter = new RateLimiter(
 }
 
 export function startServer({ port = Number(process.env.PORT ?? 8787), host = process.env.HOST ?? '127.0.0.1', ...opts } = {}) {
-  const server = createServer(createApp(opts));
+  const server = createServer({ maxHeaderSize: 8192, headersTimeout: 10_000, requestTimeout: 15_000 }, createApp(opts));
+  server.maxHeadersCount = 64;
   return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
 }
 

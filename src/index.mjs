@@ -1,9 +1,10 @@
 // @shadojus/open-sky-telemetry — public API. Zero dependencies.
 import dns from 'node:dns';
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { readFileSync, writeFileSync, existsSync, lstatSync, mkdirSync, renameSync, unlinkSync } from 'node:fs';
 import zlib from 'node:zlib';
 try { dns.setDefaultResultOrder('ipv4first'); } catch { /* ignore */ }
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ephemeris, toMillis } from './ephemeris.mjs';
@@ -55,6 +56,35 @@ export function assertAllowedUrl(url) {
   return u.toString();
 }
 
+/** Read a body up to `maxBytes`, cancelling the transfer as soon as the cap is exceeded. */
+async function readBounded(res, maxBytes) {
+  if (!res.body) return '';
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of res.body) {
+    total += chunk.byteLength;
+    if (total > maxBytes) throw new Error('upstream payload too large');
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+/**
+ * Per-user cache directory (0700). Returns null when the path is a link or belongs
+ * to someone else, so a shared temp folder can neither redirect writes nor feed data.
+ */
+function privateCacheDir() {
+  try {
+    const { uid } = userInfo();
+    const dir = join(tmpdir(), `open-sky-telemetry-${uid >= 0 ? uid : 'user'}`);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = lstatSync(dir);
+    if (!st.isDirectory()) return null;
+    if (uid >= 0 && (st.uid !== uid || (st.mode & 0o077) !== 0)) return null;
+    return dir;
+  } catch { return null; }
+}
+
 /** Allow-listed JSON GET with timeout + size cap (1 transient retry on default fetch). */
 export async function fetchJson(url, { fetchImpl = globalThis.fetch, timeoutMs = 15000, maxBytes = 8_000_000 } = {}) {
   const safe = assertAllowedUrl(url);
@@ -64,9 +94,7 @@ export async function fetchJson(url, { fetchImpl = globalThis.fetch, timeoutMs =
     try {
       const res = await fetchImpl(safe, { headers: { accept: 'application/json', 'user-agent': `open-sky-telemetry/${VERSION}` }, redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
       if (!res.ok) throw new Error(`upstream ${new URL(safe).hostname} HTTP ${res.status}`);
-      const text = await res.text();
-      if (text.length > maxBytes) throw new Error('upstream payload too large');
-      return JSON.parse(text);
+      return JSON.parse(await readBounded(res, maxBytes));
     } catch (err) {
       lastErr = err;
       if (i + 1 < attempts) await new Promise((r) => setTimeout(r, 350));
@@ -98,6 +126,8 @@ export async function fetchSolarWind(opts = {}) {
   return parseSolarWindSummary(s, m);
 }
 
+const FAILURE_TTL_MS = 30_000;
+
 const num = (v, name, lo, hi) => {
   if (v === null || v === undefined || (typeof v === 'string' && v.trim() === '')) throw new RangeError(`${name} must be a number in [${lo}, ${hi}]`);
   const n = typeof v === 'string' ? Number(v) : v;
@@ -121,6 +151,8 @@ export class SkyTelemetry {
     this.fetchImpl = fetchImpl;
     this.cacheMs = cacheMs;
     this._live = new Map();
+    this._pending = new Map();
+    this._failed = new Map();
     this.setSeed(seed);
   }
 
@@ -146,10 +178,24 @@ export class SkyTelemetry {
     };
   }
 
+  /** One upstream refresh per key at a time; a failure is remembered briefly so outages are not hammered. */
+  _once(key, load) {
+    const failed = this._failed.get(key);
+    if (failed && Date.now() - failed.at < Math.min(FAILURE_TTL_MS, this.cacheMs)) return Promise.reject(failed.err);
+    let task = this._pending.get(key);
+    if (!task) {
+      task = Promise.resolve().then(load)
+        .then((v) => { this._failed.delete(key); return v; }, (err) => { this._failed.set(key, { at: Date.now(), err }); throw err; })
+        .finally(() => this._pending.delete(key));
+      this._pending.set(key, task);
+    }
+    return task;
+  }
+
   /** Refresh live CelesTrak elements (5-minute TTL cache by default) with graceful seed fallback. */
   async ensureLive(group = 'stations') {
     try {
-      await this.refreshFromCelesTrak(group);
+      await this._once(`gp:${group}`, () => this.refreshFromCelesTrak(group));
       return { isLive: true, fallback: false };
     } catch (err) {
       return { isLive: false, fallback: true, liveError: err?.message ?? String(err) };
@@ -275,9 +321,14 @@ export class SkyTelemetry {
         const cached = this._live.get('sw');
         if (cached && Date.now() - cached.at < Math.min(this.cacheMs, 5 * 60000)) ({ kpSeries, solarWind } = cached.v);
         else {
-          kpSeries = await fetchKpIndex({ fetchImpl: this.fetchImpl });
-          solarWind = await fetchSolarWind({ fetchImpl: this.fetchImpl }).catch(() => snap.solarWind);
-          this._live.set('sw', { at: Date.now(), v: { kpSeries, solarWind } });
+          ({ kpSeries, solarWind } = await this._once('sw', async () => {
+            const v = {
+              kpSeries: await fetchKpIndex({ fetchImpl: this.fetchImpl }),
+              solarWind: await fetchSolarWind({ fetchImpl: this.fetchImpl }).catch(() => snap.solarWind),
+            };
+            this._live.set('sw', { at: Date.now(), v });
+            return v;
+          }));
         }
         source = 'live';
         isLive = true;
@@ -320,7 +371,9 @@ export class SkyTelemetry {
     const cached = this._live.get(key);
     if (cached && Date.now() - cached.at < this.cacheMs) return { group, updated: 0, cached: true };
     const useDiskCache = this.fetchImpl === globalThis.fetch && this.cacheMs > 0;
-    const diskPath = useDiskCache ? join(tmpdir(), `open-sky-telemetry-gp-${group}.json`) : null;
+    if (!CELESTRAK_GROUPS.includes(group)) throw new RangeError(`unsupported CelesTrak group: ${group}`);
+    const cacheDir = useDiskCache ? privateCacheDir() : null;
+    const diskPath = cacheDir ? join(cacheDir, `gp-${group}.json`) : null;
     let rows = null;
     let fromDisk = false;
     if (diskPath && existsSync(diskPath)) {
@@ -335,7 +388,11 @@ export class SkyTelemetry {
     if (!rows) {
       rows = await fetchCelesTrakGP(group, { fetchImpl: this.fetchImpl });
       if (diskPath) {
-        try { writeFileSync(diskPath, JSON.stringify({ at: Date.now(), rows })); } catch { /* ignore */ }
+        const part = `${diskPath}.${randomUUID()}`;
+        try {
+          writeFileSync(part, JSON.stringify({ at: Date.now(), rows }), { flag: 'wx', mode: 0o600 });
+          renameSync(part, diskPath);
+        } catch { try { unlinkSync(part); } catch { /* ignore */ } }
       }
     }
     let updated = 0;
