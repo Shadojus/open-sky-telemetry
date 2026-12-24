@@ -96,11 +96,18 @@ export function parseTLEText(text) {
   return out;
 }
 
-/** Epoch string from OMM (may lack the trailing Z) to ms UTC. */
+/**
+ * Epoch string from OMM (may lack the trailing Z) to ms UTC. OMM epochs carry
+ * microseconds; Date.parse drops everything below a millisecond (up to 7 m along
+ * the track in low orbit), so the fraction is added back by hand.
+ */
 function parseEpoch(e) {
   if (typeof e === 'number') return e;
-  const s = String(e);
-  return Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(s) ? s : `${s}Z`);
+  const s = String(e).trim();
+  const m = /^(.*T\d\d:\d\d:\d\d)\.(\d+)(.*)$/.exec(s);
+  const base = m ? m[1] + m[3] : s;
+  const ms = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(base) ? base : `${base}Z`);
+  return m ? ms + Number(`0.${m[2]}`) * 1000 : ms;
 }
 
 /** Upstream text may reach terminals, logs and MCP clients: drop control/format characters, cap the length. */
@@ -363,7 +370,9 @@ function sunAltitude(lat, lng, ms) {
  * Predict passes over an observer within `hours` from `start`.
  * Horizon crossings (0 deg) define AOS/LOS; passes whose culmination is below
  * `minElevationDeg` are dropped. `visible` = satellite sunlit at culmination
- * while the observer's Sun is below -6 deg (civil twilight).
+ * while the observer's Sun is below -6 deg (civil twilight); it says nothing
+ * about brightness. A geostationary satellite above `minElevationDeg` yields one
+ * `continuous` entry spanning the whole window.
  */
 export function nextPasses(src, lat, lng, { hours = 24, start, minElevationDeg = 10, heightM = 0, stepSec } = {}) {
   checkObserver(lat, lng);
@@ -383,7 +392,8 @@ export function nextPasses(src, lat, lng, { hours = 24, start, minElevationDeg =
   if (prevV > 0 && classifyOrbit(el) === 'GEO') {
     // Geostationary: effectively continuous visibility.
     const la = lookAngles(el, lat, lng, t0, { heightM });
-    return [{ noradId: el.noradId, name: el.name, continuous: true, aos: isoSec(t0), tca: isoSec(t0), los: isoSec(tEnd), durationSec: hours * 3600, maxElevationDeg: la.elevationDeg, aosAzimuthDeg: la.azimuthDeg, tcaAzimuthDeg: la.azimuthDeg, losAzimuthDeg: la.azimuthDeg, visible: false }];
+    if (la.elevationDeg < minElevationDeg) return [];
+    return [{ noradId: el.noradId, name: el.name, continuous: true, aos: isoSec(t0), tca: isoSec(t0), los: isoSec(tEnd), durationSec: Math.round(hours * 3600), maxElevationDeg: la.elevationDeg, aosAzimuthDeg: la.azimuthDeg, tcaAzimuthDeg: la.azimuthDeg, losAzimuthDeg: la.azimuthDeg, tcaRangeKm: la.rangeKm, sunlit: la.sunlit, visible: false }];
   }
   let aos = prevV > 0 ? t0 : null;
   for (let t = t0 + step; t <= tEnd + step && passes.length < 200; t += step) {

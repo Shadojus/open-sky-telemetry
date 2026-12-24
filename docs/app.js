@@ -270,11 +270,18 @@ function drawMoon(k, waxing) {
 function renderAuroraRadar() {
   const svg = $('aurora');
   svg.textContent = '';
+  // Seen from above the observer's own pole, drawn the way polar maps are: 90° E on the right,
+  // Greenwich at the bottom in the north and at the top in the south.
+  const south = state.lat < 0, sign = south ? -1 : 1;
+  svg.setAttribute('aria-label', `Polar radar of the ${south ? 'southern' : 'northern'} aurora oval with Kp gauge`);
   const R = (lat) => (90 - lat) / 70 * 92;
-  const P = (lat, lng) => { const r = R(Math.max(lat, 20)); const a = lng * Math.PI / 180; return [r * Math.sin(a), -r * Math.cos(a)]; };
+  const P = (lat, lng) => { const r = R(Math.max(sign * lat, 20)); const a = lng * Math.PI / 180; return [r * Math.sin(a), sign * r * Math.cos(a)]; };
   for (const lat of [30, 50, 70]) el('circle', { r: R(lat), fill: 'none', stroke: '#1c2a3a', 'stroke-width': 0.8 }, svg);
   el('path', { d: 'M-92 0H92M0 -92V92', stroke: '#1c2a3a', 'stroke-width': 0.8 }, svg);
-  for (let lat of [30, 50, 70]) { const tx = el('text', { x: 2, y: -R(lat) - 1, fill: '#4a6a7e', 'font-size': 6, 'font-family': 'monospace' }, svg); tx.textContent = lat + '°'; }
+  for (const lat of [30, 50, 70]) { const tx = el('text', { x: 2, y: -R(lat) - 1, fill: '#4a6a7e', 'font-size': 6, 'font-family': 'monospace' }, svg); tx.textContent = lat + (south ? '° S' : '° N'); }
+  for (const [txt, x, y, anchor] of [['0°', -3, sign * 90, 'end'], ['180°', -3, -sign * 84, 'end'], ['90° E', 90, -3, 'end'], ['90° W', -90, -3, 'start']]) {
+    const tx = el('text', { x, y: y + 2, fill: '#4a6a7e', 'font-size': 6, 'font-family': 'monospace', 'text-anchor': anchor }, svg); tx.textContent = txt;
+  }
   // Kp gauge: 9 segments
   const kp = state.kp;
   for (let i = 0; i < 9; i++) {
@@ -284,17 +291,18 @@ function renderAuroraRadar() {
     el('path', { d, fill: 'none', 'stroke-width': 5, stroke: on ? (i >= 4 ? '#ff5a6a' : i >= 2 ? '#ffb22e' : '#4dffa6') : '#1c2a3a' }, svg);
   }
   const o = auroraOval(kp);
-  const pts = o.north.map(([la, ln]) => P(la, ln));
+  const pts = (south ? o.south : o.north).map(([la, ln]) => P(la, ln));
   el('path', { d: pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join('') + 'Z', fill: '#4dffa6', 'fill-opacity': 0.08, stroke: '#4dffa6', 'stroke-width': 1.2 }, svg);
-  if (state.lat > 20) {
+  if (Math.abs(state.lat) > 20) {
     const [ox, oy] = P(state.lat, state.lng);
     el('path', { d: `M${ox} ${oy - 4}L${ox + 4} ${oy}L${ox} ${oy + 4}L${ox - 4} ${oy}Z`, fill: '#07090E', stroke: '#ffb22e', 'stroke-width': 1.3 }, svg);
   }
   const c = el('text', { x: 0, y: 4, 'text-anchor': 'middle', fill: '#38e1ff', 'font-size': 14, 'font-family': 'monospace' }, svg);
   c.textContent = 'Kp ' + num(kp, 1);
   const g = el('text', { x: 0, y: 16, 'text-anchor': 'middle', fill: '#ffb22e', 'font-size': 8, 'font-family': 'monospace' }, svg);
-  g.textContent = kpToGScale(kp) || 'below G1';
-  $('kpTxt').textContent = `Kp ${num(kp, 1)} · ${kpToGScale(kp) || 'no storm'} · ${state.kpTime ? String(state.kpTime).slice(0, 16).replace('T', ' ') : ''}`;
+  const gs = kpToGScale(kp), storm = gs === 'G0' ? 'no storm' : `${gs} storm`;
+  g.textContent = storm;
+  $('kpTxt').textContent = `Kp ${num(kp, 1)} · ${storm}${state.kpTime ? ` · ${String(state.kpTime).slice(0, 16).replace('T', ' ')} UTC` : ''}`;
   // What counts for the observer is the Kp while it is dark there, not the current daytime value.
   const dark = nextDark(state.lat, state.lng, Date.now());
   const peak = peakKp(state.forecast, dark);

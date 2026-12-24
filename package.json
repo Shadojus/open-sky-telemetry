@@ -1,6 +1,6 @@
 {
   "name": "@shadojus/open-sky-telemetry",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Zero-dependency offline Sun/Moon ephemeris, Keplerian+J2 satellite pass prediction, NOAA SWPC space weather & aurora oval: library, REST server (OpenAPI 3.1), CLI and MCP server.",
   "license": "MIT",
   "type": "module",
@@ -54,7 +54,9 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/shadojus/open-sky-telemetry.git"
+    "url": "git+https://github.com/Shadojus/open-sky-telemetry.git"
   },
+  "homepage": "https://shadojus.github.io/open-sky-telemetry/",
+  "bugs": "https://github.com/Shadojus/open-sky-telemetry/issues",
   "dependencies": {}
 }

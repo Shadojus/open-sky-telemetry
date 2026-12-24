@@ -54,6 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     parser.add_argument("--json", action="store_true", help="output machine-readable JSON")
+    parser.add_argument(
+        "--catalog",
+        choices=("seed", "world"),
+        default="seed",
+        help="seed: 42 curated satellites (default); world: the larger bundled catalogue (about 530)",
+    )
 
     subparsers = parser.add_subparsers(dest="subcommand", help="sub-command help")
 
@@ -123,12 +129,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Support global --json before or after subcommand cleanly
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     global_json = False
+    catalog_argv: List[str] = []
     cleaned_argv: List[str] = []
-    for tok in raw_argv:
+    it = iter(raw_argv)
+    for tok in it:
         if tok == "--json":
             global_json = True
+        elif tok == "--catalog":
+            catalog_argv = ["--catalog", next(it, "")]
+        elif tok.startswith("--catalog="):
+            catalog_argv = [tok]
         else:
             cleaned_argv.append(tok)
+    cleaned_argv = catalog_argv + cleaned_argv
 
     parser = build_parser()
     args = parser.parse_args(cleaned_argv)
@@ -137,8 +150,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.print_help()
         return 0
 
-    sky = SkyTelemetry()
+    sky = SkyTelemetry(catalog=args.catalog)
     as_json = global_json or getattr(args, "json", False)
+    live = bool(getattr(args, "live", False))
+
+    def tag(x: Any) -> str:
+        if not live:
+            return ""
+        return f" [{'live' if x['isLive'] else 'seed-fallback' if x['fallback'] else 'seed'}]"
+
+    def sat_line(s: Any) -> str:
+        return f"{str(s['noradId']).rjust(6)}  {s['name'].ljust(24)} {s['group'].ljust(9)} {s['orbitClass']}  {s['perigeeKm']}×{s['apogeeKm']} km  i={s['inclinationDeg']}°"
 
     try:
         if args.subcommand == "ephemeris":
@@ -164,38 +186,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             _output(e, as_json, pretty_eph)
 
         elif args.subcommand == "satellites":
-            if args.live:
-                meta = sky.ensure_live("stations")
-                sats = sky.list_satellites(group=args.group, q=args.q, limit=args.limit)
-                payload = {"count": len(sats), **meta, "satellites": sats}
-                _output(
-                    payload,
-                    as_json,
-                    lambda x: "\n".join(
-                        [f"[{'live' if x['isLive'] else 'seed-fallback'}] {x['count']} satellite(s)"]
-                        + [
-                            f"{str(s['noradId']).rjust(6)}  {s['name'].ljust(24)} {s['group'].ljust(9)} {s['orbitClass']}  {s['perigeeKm']}×{s['apogeeKm']} km  i={s['inclinationDeg']}°"
-                            for s in x["satellites"]
-                        ]
-                    ),
-                )
-            else:
-                sats = sky.list_satellites(group=args.group, q=args.q, limit=args.limit)
-
-                def pretty_sats(items: List[Any]) -> str:
-                    return "\n".join(
-                        f"{str(s['noradId']).rjust(6)}  {s['name'].ljust(24)} {s['group'].ljust(9)} {s['orbitClass']}  {s['perigeeKm']}×{s['apogeeKm']} km  i={s['inclinationDeg']}°"
-                        for s in items
-                    )
-
-                _output(sats, as_json, pretty_sats)
+            meta = sky.ensure_live_for(args.group) if live else {"isLive": False, "fallback": False}
+            sats = sky.list_satellites(group=args.group, q=args.q, limit=args.limit)
+            _output(
+                {"count": len(sats), **meta, "satellites": sats},
+                as_json,
+                lambda x: "\n".join(([f"{x['count']} satellite(s){tag(x)}"] if live else []) + [sat_line(s) for s in x["satellites"]]),
+            )
 
         elif args.subcommand == "position":
             p = sky.position(args.target, args.time, live=args.live)
 
             def pretty_pos(x: Any) -> str:
                 status = "sunlit" if x["sunlit"] else "eclipsed"
-                return f"{x['name']}: {x['lat']}°, {x['lng']}°  alt {x['altitudeKm']} km  v {x['velocityKms']} km/s  {status}  (elements {x['epochAgeDays']} d old)"
+                return f"{x['name']}: {x['lat']}°, {x['lng']}°  alt {x['altitudeKm']} km  v {x['velocityKms']} km/s  {status}  (elements {x['epochAgeDays']} d old){tag(x)}"
 
             _output(p, as_json, pretty_pos)
 
@@ -213,7 +217,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             )
 
             def pretty_over(x: Any) -> str:
-                lines = [f"{x['count']} satellite(s) above {x['minElevationDeg']}° at {_loc(x['timestamp'])}"]
+                lines = [f"{x['count']} satellite(s) above {x['minElevationDeg']}° at {_loc(x['timestamp'])}{tag(x)}"]
                 for s in x["satellites"]:
                     status = "sunlit" if s["sunlit"] else "eclipsed"
                     lines.append(
@@ -226,49 +230,32 @@ def main(argv: Optional[List[str]] = None) -> int:
         elif args.subcommand == "passes":
             lat, lng = _resolve_coords(args.lat, args.lng, args.coords)
             assert lat is not None and lng is not None
-            if args.live:
-                meta = sky.ensure_live("stations")
-                passes = sky.next_passes(
-                    args.target,
-                    lat,
-                    lng,
-                    hours=args.hours,
-                    start=args.time,
-                    min_elevation_deg=args.min_elevation,
-                )
-                payload = {"satellite": sky.get_satellite(args.target)["name"], "lat": lat, "lng": lng, "count": len(passes), **meta, "passes": passes}
-                _output(
-                    payload,
-                    as_json,
-                    lambda x: "\n".join(
-                        f"{_loc(q['aos'])} → {_loc(q['los'])}  max {q['maxElevationDeg']:.1f}° at {_loc(q['tca'])}  az {q['aosAzimuthDeg']:.0f}°→{q['losAzimuthDeg']:.0f}°{'  VISIBLE' if q.get('visible') else ''}"
-                        for q in x["passes"]
-                    )
-                    if x["passes"]
-                    else "no passes in window",
-                )
-            else:
-                passes = sky.next_passes(
-                    args.target,
-                    lat,
-                    lng,
-                    hours=args.hours,
-                    start=args.time,
-                    min_elevation_deg=args.min_elevation,
-                )
+            group = sky.resolve(args.target)["group"]
+            meta = sky.ensure_live_for(group) if live else {"isLive": False, "fallback": False}
+            passes = sky.next_passes(
+                args.target,
+                lat,
+                lng,
+                hours=args.hours,
+                start=args.time,
+                min_elevation_deg=args.min_elevation,
+            )
+            sat = sky.get_satellite(args.target)
 
-                def pretty_passes(items: List[Any]) -> str:
-                    if not items:
-                        return "no passes in window"
-                    lines = []
-                    for q in items:
-                        vis = "  VISIBLE" if q.get("visible") else ""
-                        lines.append(
-                            f"{_loc(q['aos'])} → {_loc(q['los'])}  max {q['maxElevationDeg']:.1f}° at {_loc(q['tca'])}  az {q['aosAzimuthDeg']:.0f}°→{q['losAzimuthDeg']:.0f}°{vis}"
-                        )
-                    return "\n".join(lines)
+            def pass_line(q: Any) -> str:
+                if q.get("continuous"):
+                    return f"geostationary: always at {q['maxElevationDeg']:.1f}° elevation, az {q['tcaAzimuthDeg']:.0f}°"
+                vis = "  VISIBLE" if q.get("visible") else ""
+                return f"{_loc(q['aos'])} → {_loc(q['los'])}  max {q['maxElevationDeg']:.1f}° at {_loc(q['tca'])}  az {q['aosAzimuthDeg']:.0f}°→{q['losAzimuthDeg']:.0f}°{vis}"
 
-                _output(passes, as_json, pretty_passes)
+            _output(
+                {"satellite": sat["name"], "noradId": sat["noradId"], "lat": lat, "lng": lng, "count": len(passes), **meta, "passes": passes},
+                as_json,
+                lambda x: "\n".join(
+                    ([f"{x['satellite']}{tag(x)}"] if live else [])
+                    + ([pass_line(q) for q in x["passes"]] or ["no passes in window"])
+                ),
+            )
 
         elif args.subcommand == "space-weather":
             lat, lng = _resolve_coords(args.lat, args.lng, args.coords, optional=True)
@@ -293,6 +280,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             _output(load_sources(), as_json=True)
 
         return 0
+    except BrokenPipeError:
+        return 0  # e.g. piped into `head`
+    except (ValueError, LookupError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2  # bad input, same exit code as the Node CLI
     except Exception as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 1

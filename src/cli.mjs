@@ -17,7 +17,12 @@ Usage:
   open-sky-telemetry serve [--port 8787] [--host 127.0.0.1]
   open-sky-telemetry mcp            (or --mcp) MCP stdio server
 
-Options: --json (machine output), --live (CelesTrak/SWPC live refresh), --help, --version`;
+Options:
+  --json             machine-readable output
+  --live             refresh from CelesTrak / NOAA SWPC (elements cached 2 h, space weather 5 min;
+                     falls back to the bundled snapshot when the source cannot be reached)
+  --catalog world    use the larger bundled catalogue (about 530 satellites) instead of the curated 42
+  --help, --version`;
 
 const BOOL_FLAGS = new Set(['json', 'live', 'help', 'version', 'mcp']);
 
@@ -86,8 +91,11 @@ export async function main(argv = process.argv.slice(2)) {
   if (!cmd || opt.help || cmd === 'help') return void console.log(HELP);
   const json = Boolean(opt.json);
   const live = Boolean(opt.live);
-  const sky = new SkyTelemetry();
+  const sky = new SkyTelemetry({ catalog: opt.catalog === undefined ? 'seed' : String(opt.catalog) });
   const t = opt.time;
+  const tag = (x) => (live ? ` [${x.isLive ? 'live' : x.fallback ? 'seed-fallback' : 'seed'}]` : '');
+  const satLine = (s) => `${String(s.noradId).padStart(6)}  ${s.name.padEnd(24)} ${s.group.padEnd(9)} ${s.orbitClass}  ${s.perigeeKm}×${s.apogeeKm} km  i=${s.inclinationDeg}°`;
+  const meta = (x) => ({ isLive: x.isLive, fallback: x.fallback, ...(x.liveError ? { liveError: x.liveError } : {}) });
   switch (cmd) {
     case 'ephemeris': {
       const [lat, lng] = parseCoords(opt, pos.slice(1));
@@ -104,42 +112,36 @@ export async function main(argv = process.argv.slice(2)) {
     }
     case 'satellites': {
       const limit = opt.limit !== undefined ? n(opt.limit, 'limit') : 500;
-      if (live) {
-        const meta = await sky.ensureLive('stations');
-        const list = sky.listSatellites({ group: opt.group, q: opt.q, limit });
-        const payload = { count: list.length, ...meta, satellites: list };
-        return out(payload, json, (x) => [
-          `[${x.isLive ? 'live' : 'seed-fallback'}] ${x.count} satellite(s)`,
-          ...x.satellites.map((s) => `${String(s.noradId).padStart(6)}  ${s.name.padEnd(24)} ${s.group.padEnd(9)} ${s.orbitClass}  ${s.perigeeKm}×${s.apogeeKm} km  i=${s.inclinationDeg}°`),
-        ].join('\n'));
-      }
-      const l = sky.listSatellites({ group: opt.group, q: opt.q, limit });
-      return out(l, json, (x) => x.map((s) => `${String(s.noradId).padStart(6)}  ${s.name.padEnd(24)} ${s.group.padEnd(9)} ${s.orbitClass}  ${s.perigeeKm}×${s.apogeeKm} km  i=${s.inclinationDeg}°`).join('\n'));
+      const list = await sky.listSatellites({ group: opt.group, q: opt.q, limit, live });
+      return out({ count: list.length, ...meta(list), satellites: list }, json, (x) => [
+        ...(live ? [`${x.count} satellite(s)${tag(x)}`] : []),
+        ...x.satellites.map(satLine),
+      ].join('\n'));
     }
     case 'position': {
       const p = await sky.position(pos[1], t, { live });
-      return out(p, json, (x) => `${x.name}: ${x.lat}°, ${x.lng}°  alt ${x.altitudeKm} km  v ${x.velocityKms} km/s  ${x.sunlit ? 'sunlit' : 'eclipsed'}  (elements ${x.epochAgeDays} d old)${live ? ` [${x.isLive ? 'live' : 'seed-fallback'}]` : ''}`);
+      return out(p, json, (x) => `${x.name}: ${x.lat}°, ${x.lng}°  alt ${x.altitudeKm} km  v ${x.velocityKms} km/s  ${x.sunlit ? 'sunlit' : 'eclipsed'}  (elements ${x.epochAgeDays} d old)${tag(x)}`);
     }
     case 'overhead': {
       const [lat, lng] = parseCoords(opt, pos.slice(1));
       const minElevationDeg = opt['min-elevation'] !== undefined ? n(opt['min-elevation'], 'min-elevation') : 0;
       const limit = opt.limit !== undefined ? n(opt.limit, 'limit') : 25;
       const o = await sky.overhead(lat, lng, { timestamp: t, minElevationDeg, group: opt.group, limit, live });
-      return out(o, json, (x) => [`${x.count} satellite(s) above ${x.minElevationDeg}° at ${loc(x.timestamp)}${live ? ` [${x.isLive ? 'live' : 'seed-fallback'}]` : ''}`, ...x.satellites.map((s) => `  ${s.name.padEnd(24)} el ${s.elevationDeg.toFixed(1).padStart(5)}°  az ${s.azimuthDeg.toFixed(1).padStart(5)}°  ${s.rangeKm.toFixed(0)} km  ${s.sunlit ? 'sunlit' : 'eclipsed'}`)].join('\n'));
+      return out(o, json, (x) => [`${x.count} satellite(s) above ${x.minElevationDeg}° at ${loc(x.timestamp)}${tag(x)}`, ...x.satellites.map((s) => `  ${s.name.padEnd(24)} el ${s.elevationDeg.toFixed(1).padStart(5)}°  az ${s.azimuthDeg.toFixed(1).padStart(5)}°  ${s.rangeKm.toFixed(0)} km  ${s.sunlit ? 'sunlit' : 'eclipsed'}`)].join('\n'));
     }
     case 'passes': {
       if (!pos[1]) throw new RangeError('satellite id or name is required');
       const [lat, lng] = parseCoords(opt, pos.slice(2));
       const hours = opt.hours !== undefined ? n(opt.hours, 'hours') : 24;
       const minElevationDeg = opt['min-elevation'] !== undefined ? n(opt['min-elevation'], 'min-elevation') : 10;
-      if (live) {
-        const meta = await sky.ensureLive('stations');
-        const p = sky.nextPasses(pos[1], lat, lng, { start: t, hours, minElevationDeg });
-        const payload = { satellite: sky.getSatellite(pos[1]).name, lat, lng, count: p.length, ...meta, passes: p };
-        return out(payload, json, (x) => (x.passes.length ? x.passes.map((q) => `${loc(q.aos)} → ${loc(q.los)}  max ${q.maxElevationDeg.toFixed(1)}° at ${loc(q.tca)}  az ${q.aosAzimuthDeg.toFixed(0)}°→${q.losAzimuthDeg.toFixed(0)}°${q.visible ? '  VISIBLE' : ''}`).join('\n') : 'no passes in window'));
-      }
-      const p = sky.nextPasses(pos[1], lat, lng, { start: t, hours, minElevationDeg });
-      return out(p, json, (x) => (x.length ? x.map((q) => `${loc(q.aos)} → ${loc(q.los)}  max ${q.maxElevationDeg.toFixed(1)}° at ${loc(q.tca)}  az ${q.aosAzimuthDeg.toFixed(0)}°→${q.losAzimuthDeg.toFixed(0)}°${q.visible ? '  VISIBLE' : ''}`).join('\n') : 'no passes in window'));
+      const p = await sky.nextPasses(pos[1], lat, lng, { start: t, hours, minElevationDeg, live });
+      const sat = sky.getSatellite(pos[1]);
+      return out({ satellite: sat.name, noradId: sat.noradId, lat, lng, count: p.length, ...meta(p), passes: p }, json, (x) => [
+        ...(live ? [`${x.satellite}${tag(x)}`] : []),
+        ...(x.passes.length ? x.passes.map((q) => (q.continuous
+          ? `geostationary: always at ${q.maxElevationDeg.toFixed(1)}° elevation, az ${q.tcaAzimuthDeg.toFixed(0)}°`
+          : `${loc(q.aos)} → ${loc(q.los)}  max ${q.maxElevationDeg.toFixed(1)}° at ${loc(q.tca)}  az ${q.aosAzimuthDeg.toFixed(0)}°→${q.losAzimuthDeg.toFixed(0)}°${q.visible ? '  VISIBLE' : ''}`)) : ['no passes in window']),
+      ].join('\n'));
     }
     case 'space-weather': {
       const [lat, lng] = parseCoords(opt, pos.slice(1), true);
@@ -152,12 +154,12 @@ export async function main(argv = process.argv.slice(2)) {
     case 'serve': {
       const { startServer } = await import('./server.mjs');
       const port = opt.port !== undefined ? n(opt.port, 'port') : Number(process.env.PORT ?? 8787);
-      const s = await startServer({ port, host: opt.host ?? '127.0.0.1' });
+      const s = await startServer({ port, host: opt.host ?? process.env.HOST ?? '127.0.0.1', sky });
       const a = s.address();
       console.error(`open-sky-telemetry listening on http://${a.address}:${a.port}`);
       return;
     }
-    case 'mcp': { const { serveStdio } = await import('./mcp.mjs'); serveStdio(); return; }
+    case 'mcp': { const { serveStdio } = await import('./mcp.mjs'); serveStdio({ sky }); return; }
     default: throw new RangeError(`unknown command: ${cmd}\n\n${HELP}`);
   }
 }
@@ -169,5 +171,7 @@ const isMain = (() => {
 })();
 
 if (isMain) {
+  // `open-sky-telemetry satellites | head` closes the pipe early; that is not an error.
+  process.stdout.on('error', (err) => { if (err.code === 'EPIPE') process.exit(0); else throw err; });
   main().catch((err) => { console.error(`error: ${err.message}`); process.exitCode = err instanceof RangeError ? 2 : 1; });
 }

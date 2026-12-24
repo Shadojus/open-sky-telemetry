@@ -11,10 +11,11 @@
       "format": "CCSDS OMM as JSON (FORMAT=json) or TLE (FORMAT=tle)",
       "url": "https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=json",
       "urlTemplate": "https://celestrak.org/NORAD/elements/gp.php?GROUP={group}&FORMAT=json",
+      "urlTemplateById": "https://celestrak.org/NORAD/elements/gp.php?CATNR={noradId}&FORMAT=json",
       "docs": "https://celestrak.org/NORAD/documentation/gp-data-formats.php",
       "license": "Public data; free use with attribution. CelesTrak asks clients to cache and not to poll a group more than once per update cycle (about every 2 hours).",
       "attribution": "Orbital elements: CelesTrak (celestrak.org), sourced from the US Space Force public GP catalogue.",
-      "refreshPolicy": "Live adapter caches each group for at least 2 hours."
+      "refreshPolicy": "Live adapters fetch a group at most once every 2 hours (in memory and in a per-user cache directory) and fall back to the bundled snapshot when CelesTrak cannot be reached. The Starlink sample is fetched by catalogue number (CATNR), never as the whole group."
     },
     {
       "id": "noaa-swpc-kp",
@@ -25,7 +26,31 @@
       "url": "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json",
       "docs": "https://www.swpc.noaa.gov/products/planetary-k-index",
       "license": "US Government work, public domain (17 U.S.C. 105).",
-      "attribution": "Space weather data: NOAA Space Weather Prediction Center."
+      "attribution": "Space weather data: NOAA Space Weather Prediction Center.",
+      "refreshPolicy": "Live adapters cache space weather for 5 minutes."
+    },
+    {
+      "id": "noaa-swpc-kp-forecast",
+      "name": "NOAA SWPC 3-day planetary K-index forecast",
+      "operator": "NOAA Space Weather Prediction Center",
+      "kind": "space-weather",
+      "format": "JSON",
+      "url": "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json",
+      "docs": "https://www.swpc.noaa.gov/products/3-day-forecast",
+      "license": "US Government work, public domain (17 U.S.C. 105).",
+      "attribution": "Kp forecast: NOAA Space Weather Prediction Center.",
+      "usedBy": "Static explorer in docs/ only (aurora outlook for the coming night)."
+    },
+    {
+      "id": "natural-earth-land",
+      "name": "Natural Earth 1:110m land polygons",
+      "operator": "Natural Earth (naturalearthdata.com)",
+      "kind": "basemap",
+      "format": "Simplified rings in docs/data/land.json",
+      "url": "https://www.naturalearthdata.com/downloads/110m-physical-vectors/",
+      "license": "Public domain.",
+      "attribution": "Land outline: Natural Earth.",
+      "usedBy": "Static explorer in docs/ only."
     },
     {
       "id": "noaa-swpc-solar-wind",

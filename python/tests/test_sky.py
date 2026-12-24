@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -44,6 +45,8 @@ if str(_PKG_DIR) not in sys.path:
     sys.path.insert(0, str(_PKG_DIR))
 
 from shadojus_sky_telemetry import (
+    load_seed,
+    load_world_satellites,
     SkyTelemetry,
     assert_allowed_url,
     aurora_boundary_latitude,
@@ -336,7 +339,7 @@ class TestSkyTelemetryClient(unittest.TestCase):
     def test_health_and_sources(self):
         h = self.sky.health()
         self.assertEqual(h["status"], "ok")
-        self.assertEqual(h["version"], "1.0.0")
+        self.assertEqual(h["version"], "1.1.0")
         srcs = self.sky.sources()
         self.assertIsInstance(srcs, dict)
 
@@ -432,6 +435,102 @@ class TestNetworkSafety(unittest.TestCase):
         self.assertEqual(res[0]["kp"], 3.33)
 
 
+def _keys(x):
+    """Key structure of a JSON value, in order."""
+    if isinstance(x, dict):
+        return [(k, _keys(v)) for k, v in x.items()]
+    if isinstance(x, list):
+        return [_keys(v) for v in x[:1]]
+    return None
+
+
+def _differences(a, b, path="$"):
+    """Paths where two JSON values differ; floats may differ in their last printed digit."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return [d for k in a.keys() | b.keys() for d in _differences(a.get(k), b.get(k), f"{path}.{k}")]
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        return [d for i, (x, y) in enumerate(zip(a, b)) for d in _differences(x, y, f"{path}[{i}]")]
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool) and not isinstance(b, bool):
+        return [] if abs(a - b) <= 2e-3 else [f"{path}: {a} != {b}"]
+    return [] if a == b else [f"{path}: {a!r} != {b!r}"]
+
+
+class TestLiveRefresh(unittest.TestCase):
+    """Live refresh against a fake CelesTrak that answers with the seed's own records."""
+
+    def setUp(self):
+        self.seed = load_seed()
+        self.by_id = {s["noradId"]: s["omm"] for s in self.seed["satellites"]}
+        self.urls = []
+
+    def _fake(self, fail=None):
+        def fetch(url, **_kw):
+            self.urls.append(url)
+            if fail and fail in url:
+                raise OSError("network down")
+            if "CATNR=" in url:
+                return [self.by_id[int(url.split("CATNR=")[1].split("&")[0])]]
+            return [s["omm"] for s in self.seed["satellites"]]
+
+        return fetch
+
+    def _groups(self):
+        return [u.split("GROUP=")[1].split("&")[0] for u in self.urls if "GROUP=" in u]
+
+    def test_refreshes_the_group_that_is_asked_for(self):
+        with patch("shadojus_sky_telemetry.client.fetch_json", self._fake()):
+            sky = SkyTelemetry()
+            self.assertEqual(sky.cache_ms, 2 * 60 * 60 * 1000)
+            self.assertTrue(sky.position("NOAA 20", "2026-11-28T12:00:00Z", live=True)["isLive"])
+            self.assertEqual(self._groups(), ["weather"])
+            self.urls.clear()
+            self.assertTrue(sky.ensure_live_for("starlink")["isLive"])
+            self.assertEqual(len(self.urls), 8)
+            self.assertTrue(all("CATNR=" in u for u in self.urls))
+            self.urls.clear()
+            self.assertTrue(sky.overhead(52.52, 13.405, "2026-11-28T12:00:00Z", live=True)["isLive"])
+            self.assertEqual(self._groups(), ["stations", "visual", "science"])
+            self.urls.clear()
+            sky.overhead(52.52, 13.405, "2026-11-28T12:00:00Z", live=True)
+            self.assertEqual(self.urls, [], "everything is cached for two hours")
+
+    def test_partial_outage_is_a_fallback_and_stops_early(self):
+        with patch("shadojus_sky_telemetry.client.fetch_json", self._fake(fail="GROUP=visual")):
+            sky = SkyTelemetry()
+            r = sky.overhead(52.52, 13.405, "2026-11-28T12:00:00Z", live=True)
+            self.assertEqual((r["isLive"], r["fallback"]), (False, True))
+            self.assertIn("network down", r["liveError"])
+            self.assertEqual(self._groups(), ["stations", "visual"])
+            sky.overhead(52.52, 13.405, "2026-11-28T12:00:00Z", live=True)
+            self.assertEqual(self._groups(), ["stations", "visual"], "a failure is not retried at once")
+            self.assertTrue(sky.ensure_live_for("stations")["isLive"])
+
+    def test_as_group_files_unknown_objects(self):
+        with patch("shadojus_sky_telemetry.client.fetch_json", self._fake()):
+            sky = SkyTelemetry(seed={**self.seed, "satellites": [s for s in self.seed["satellites"] if s["group"] == "stations"]})
+            self.assertEqual(sky.refresh_from_celestrak("weather")["updated"], 9)
+            self.assertEqual(sky.refresh_from_celestrak("gnss", as_group="gnss")["updated"], len(self.seed["satellites"]))
+            with self.assertRaises(ValueError):
+                sky.refresh_from_celestrak("nope")
+
+    def test_geostationary_and_world_catalog(self):
+        sky = SkyTelemetry()
+        t = "2026-11-28T12:00:00Z"
+        p = sky.next_passes("METEOSAT-11", 52.52, 13.405, start=t, hours=24)
+        self.assertEqual(len(p), 1)
+        self.assertTrue(p[0]["continuous"])
+        self.assertEqual(p[0]["durationSec"], 86400)
+        self.assertIn("tcaRangeKm", p[0])
+        self.assertEqual(sky.next_passes("METEOSAT-11", 52.52, 13.405, start=t, hours=24, min_elevation_deg=40), [])
+        world = SkyTelemetry(catalog="world")
+        self.assertEqual(len(world.sats), load_world_satellites()["count"])
+        self.assertEqual(world.health()["catalog"], "world")
+        with self.assertRaises(ValueError):
+            SkyTelemetry(catalog="galaxy")
+        with self.assertRaises(ValueError):
+            sky.list_satellites(limit=0)
+
+
 class TestCLISubprocessSmoke(unittest.TestCase):
     def _run_cli(self, *args):
         env = dict(os.environ)
@@ -453,9 +552,9 @@ class TestCLISubprocessSmoke(unittest.TestCase):
     def test_cli_satellites(self):
         out = self._run_cli("satellites", "--group", "stations", "--json")
         data = json.loads(out)
-        self.assertIsInstance(data, list)
-        self.assertGreaterEqual(len(data), 1)
-        self.assertTrue(any(s["noradId"] == 25544 for s in data))
+        self.assertEqual(list(data), ["count", "isLive", "fallback", "satellites"])
+        self.assertEqual(data["count"], 9)
+        self.assertTrue(any(s["noradId"] == 25544 for s in data["satellites"]))
 
     def test_cli_overhead(self):
         out = self._run_cli("overhead", "--lat", "52.52", "--lng", "13.405", "--time", "2026-11-28T12:00:00Z", "--json")
@@ -466,8 +565,36 @@ class TestCLISubprocessSmoke(unittest.TestCase):
     def test_cli_passes(self):
         out = self._run_cli("passes", "iss", "--lat", "52.52", "--lng", "13.405", "--time", "2026-11-28T12:00:00Z", "--json")
         data = json.loads(out)
-        self.assertIsInstance(data, list)
-        self.assertGreaterEqual(len(data), 1)
+        self.assertEqual(list(data), ["satellite", "noradId", "lat", "lng", "count", "isLive", "fallback", "passes"])
+        self.assertEqual(data["count"], len(data["passes"]))
+        self.assertGreaterEqual(data["count"], 1)
+
+    def test_cli_world_catalog_and_exit_codes(self):
+        data = json.loads(self._run_cli("satellites", "--catalog", "world", "--group", "gnss", "--json"))
+        self.assertGreater(data["count"], 100)
+        self.assertIn("geostationary", self._run_cli("passes", "METEOSAT-11", "52.52,13.405", "--time", "2026-11-28T12:00:00Z"))
+        env = dict(os.environ, PYTHONPATH=str(_PKG_DIR), PYTHONDONTWRITEBYTECODE="1")
+        bad = subprocess.run([sys.executable, "-B", "-m", "shadojus_sky_telemetry", "position", "no-such-satellite"], env=env, capture_output=True, text=True)
+        self.assertEqual(bad.returncode, 2)
+        self.assertEqual(bad.stderr.strip(), "error: unknown satellite: no-such-satellite")
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_cli_json_matches_node_cli(self):
+        """Both command lines print the same JSON for the same question."""
+        node_cli = str(_PKG_DIR.parent / "src" / "cli.mjs")
+        t = "2026-11-28T12:00:00Z"
+        for args in (
+            ["satellites", "--group", "weather", "--json"],
+            ["passes", "ISS", "52.52,13.405", "--time", t, "--hours", "12", "--json"],
+            ["passes", "METEOSAT-11", "52.52,13.405", "--time", t, "--json"],
+            ["overhead", "52.52,13.405", "--time", t, "--json"],
+            ["position", "hubble", "--time", t, "--json"],
+            ["space-weather", "69.65,18.96", "--json"],
+        ):
+            py = json.loads(self._run_cli(*args))
+            js = json.loads(subprocess.run(["node", node_cli, *args], capture_output=True, text=True, check=True).stdout)
+            self.assertEqual(_keys(py), _keys(js), args)
+            self.assertEqual(_differences(py, js), [], args)
 
     def test_cli_space_weather(self):
         out = self._run_cli("space-weather", "--lat", "69.65", "--lng", "18.96", "--json")

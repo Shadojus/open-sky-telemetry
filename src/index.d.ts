@@ -5,6 +5,22 @@ export const VERSION: string;
 export const ALLOWED_HOSTS: readonly string[];
 export const GROUPS: readonly ['stations', 'science', 'weather', 'starlink'];
 export const CELESTRAK_GROUPS: readonly string[];
+export const LIVE_SOURCES: Readonly<Record<string, readonly string[] | 'by-id'>>;
+export const GP_CACHE_MS: number;
+export const SPACE_WEATHER_CACHE_MS: number;
+export const SEED_PATH: string;
+export const SOURCES_PATH: string;
+export const WORLD_SATELLITES_PATH: string;
+export const UPSTREAM: Readonly<{ celestrakGp(group: string): string; celestrakGpById(noradId: number): string; kp: string; windSpeed: string; windMag: string }>;
+export const RAD: number;
+export const DEG: number;
+export const AU_KM: number;
+export const EARTH_RADIUS_KM: number;
+export const MU_KM3_S2: number;
+export const RE_KM: number;
+export const J2: number;
+export const WGS84_A: number;
+export const WGS84_F: number;
 export const SUN_ALTITUDES: Readonly<{ sunrise: number; civil: number; nautical: number; astronomical: number; goldenHigh: number; goldenLow: number }>;
 export const MOON_PHASE_NAMES: readonly string[];
 export const SYNODIC_MONTH_DAYS: number;
@@ -33,7 +49,13 @@ export type LightPhase = 'day' | 'golden-hour' | 'civil-twilight' | 'nautical-tw
 export interface Ephemeris { lat: number; lng: number; timestamp: string; lightPhase: LightPhase; sun: SunPosition & SunTimes; moon: MoonPosition & MoonPhase & MoonTimes }
 export interface Terminator { subsolar: { lat: number; lng: number }; altitudeDeg: number; nightPole: 'north' | 'south'; points: [number, number][] }
 
+/** ms, Date, ISO-8601 string or numeric string; numbers below 1e11 are read as unix seconds. Missing = now. */
 export function toMillis(t?: Timestamp): number;
+export function julianCenturies(ms: number): number;
+export function solarCoordinates(ms: number): { eclipticLongitudeDeg: number; declinationDeg: number; rightAscensionDeg: number; distanceAu: number; obliquityDeg: number; equationOfTimeMin: number };
+export function lunarCoordinates(ms: number): { eclipticLongitudeDeg: number; eclipticLatitudeDeg: number; parallaxDeg: number; distanceKm: number; rightAscensionDeg: number; declinationDeg: number };
+export function refractionDeg(altDeg: number): number;
+export function equatorialToHorizontal(raDeg: number, decDeg: number, lat: number, lng: number, ms: number): { altitudeDeg: number; azimuthDeg: number; hourAngleDeg: number };
 export function julianDate(ms: number): number;
 export function gmstDeg(ms: number): number;
 export function sunPosition(lat: number, lng: number, timestamp?: Timestamp): SunPosition;
@@ -77,6 +99,12 @@ export function lookAngles(src: ElementSource, lat: number, lng: number, timesta
 export function groundTrack(src: ElementSource, opts?: { start?: Timestamp; minutes?: number; stepSec?: number }): { timestamp: string; lat: number; lng: number; altitudeKm: number; sunlit: boolean }[];
 export function nextPasses(src: ElementSource, lat: number, lng: number, opts?: PassOptions): Pass[];
 export function isSunlit(posEci: { x: number; y: number; z: number }, ms: number): boolean;
+export interface Vec3 { x: number; y: number; z: number }
+export function propagateEci(src: ElementSource, timestamp?: Timestamp): { elements: Elements; ms: number; position: Vec3; velocity: Vec3 };
+export function eciToEcef(p: Vec3, ms: number): Vec3;
+export function ecefToGeodetic(p: Vec3): { lat: number; lng: number; altitudeKm: number };
+export function geodeticToEcef(lat: number, lng: number, heightM?: number): Vec3;
+export function sunEci(ms: number): Vec3;
 
 // ---------- Space weather ----------
 export interface KpRow { time: string; kp: number }
@@ -98,14 +126,18 @@ export interface FetchOptions { fetchImpl?: typeof fetch; timeoutMs?: number; ma
 export function assertAllowedUrl(url: string): string;
 export function fetchJson(url: string, opts?: FetchOptions): Promise<unknown>;
 export function fetchCelesTrakGP(group?: string, opts?: FetchOptions): Promise<OMM[]>;
+export function fetchCelesTrakById(noradId: number, opts?: FetchOptions): Promise<OMM[]>;
 export function fetchKpIndex(opts?: FetchOptions): Promise<KpRow[]>;
 export function fetchSolarWind(opts?: FetchOptions): Promise<SolarWind>;
 export function loadSeed(): Seed;
 export function loadSources(): Record<string, unknown>;
+export interface WorldCatalog { source: string; builtAt: string; groups: string[]; groupCounts: Record<string, number>; count: number; satellites: (Seed['satellites'][number] & { groups?: string[]; roleDe?: string; roleEn?: string })[] }
+/** Larger bundled catalogue (about 530 objects). Use it with `new SkyTelemetry({ catalog: 'world' })`. */
+export function loadWorldSatellites(): WorldCatalog;
 
 export interface Seed {
   generatedAt: string; note?: string;
-  satellites: { noradId: number; name: string; group: string; orbitClass: string; sourceId: string; omm: OMM }[];
+  satellites: { noradId: number; name: string; group: string; orbitClass?: string; sourceId?: string; omm: OMM }[];
   spaceWeather: { sourceIds: string[]; kp: { time: string; value: number; gScale: GScale; auroraBoundaryGeomagLatDeg: number }; kpSeries: KpRow[]; solarWind: SolarWind };
 }
 export interface SatelliteSummary { noradId: number; name: string; group: string; orbitClass: string; intlDesignator: string | null; epoch: string; inclinationDeg: number; eccentricity: number; periodMin: number; perigeeKm: number; apogeeKm: number; sourceId: string }
@@ -113,8 +145,13 @@ export interface SpaceWeather extends LiveMeta { source: 'seed' | 'live'; kp: Se
 export interface OverheadResult extends LiveMeta { lat: number; lng: number; timestamp: string; minElevationDeg: number; count: number; satellites: (LookAngles & { group: string; orbitClass: string })[] }
 
 export class SkyTelemetry {
-  constructor(opts?: { seed?: Seed; fetchImpl?: typeof fetch; cacheMs?: number });
+  /** `cacheMs`: how long live orbital elements are kept (default 2 h, as CelesTrak asks); space weather is kept at most 5 min. */
+  constructor(opts?: { seed?: Seed; catalog?: 'seed' | 'world'; fetchImpl?: typeof fetch; cacheMs?: number });
+  readonly catalog: 'seed' | 'world';
+  /** Refresh one CelesTrak group by its CelesTrak name. */
   ensureLive(group?: string): Promise<LiveMeta>;
+  /** Refresh the elements behind one catalogue group, or behind all of them. */
+  ensureLiveFor(group?: string): Promise<LiveMeta>;
   listSatellites(opts?: { group?: string; q?: string; limit?: number; live?: false }): SatelliteSummary[] & LiveMeta;
   listSatellites(opts: { group?: string; q?: string; limit?: number; live: true }): Promise<SatelliteSummary[] & LiveMeta>;
   getSatellite(id: string | number): SatelliteSummary & { omm: OMM };
@@ -132,5 +169,5 @@ export class SkyTelemetry {
   refreshFromCelesTrak(group?: string, opts?: { as?: string }): Promise<{ group: string; updated: number; cached: boolean }>;
   addTLE(text: string, group?: string): number;
   sources(): Record<string, unknown>;
-  health(): { status: 'ok'; version: string; satellites: number; seedGeneratedAt: string; oldestElementAgeDays: number; newestElementAgeDays: number };
+  health(): { status: 'ok'; version: string; catalog: 'seed' | 'world'; satellites: number; seedGeneratedAt: string; oldestElementAgeDays: number | null; newestElementAgeDays: number | null };
 }
