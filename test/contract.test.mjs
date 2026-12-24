@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as sky from '../src/index.mjs';
 import { createApp, RateLimiter, OPENAPI } from '../src/server.mjs';
-import { createHandler, TOOLS, PROTOCOL_VERSION } from '../src/mcp.mjs';
+import { createHandler, TOOLS, PROTOCOL_VERSION, PROTOCOL_VERSIONS } from '../src/mcp.mjs';
 import { createServer } from 'node:http';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -77,7 +77,7 @@ test('SOURCES: allow-list, attribution and licence for every source', () => {
   assert.deepEqual(s.allowedHosts, [...sky.ALLOWED_HOSTS]);
   for (const src of s.sources) {
     for (const k of ['id', 'name', 'operator', 'kind', 'url', 'license', 'attribution']) assert.ok(src[k], `${src.id}.${k}`);
-    if (src.kind !== 'algorithm') assert.ok(sky.ALLOWED_HOSTS.includes(new URL(src.url).hostname), src.url);
+    if (src.kind !== 'algorithm' && src.kind !== 'basemap') assert.ok(sky.ALLOWED_HOSTS.includes(new URL(src.url).hostname), src.url);
   }
   assert.ok(s.sources.find((x) => x.url === 'https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=json'));
   assert.ok(s.sources.find((x) => x.url === 'https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json'));
@@ -425,8 +425,10 @@ test('HTTP: rate limiter returns 429 and groups IPv6 by /64', async () => {
 // ---------------- MCP ----------------
 test('MCP handler: initialize, tools/list, all four tools, errors', async () => {
   const h = createHandler();
-  const init = await h({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: PROTOCOL_VERSION } });
-  assert.equal(init.result.protocolVersion, '2024-11-05');
+  const init = await h({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } });
+  assert.equal(init.result.protocolVersion, '2024-11-05', 'a revision the client asks for and we speak is echoed');
+  for (const v of PROTOCOL_VERSIONS) assert.equal((await h({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: v } })).result.protocolVersion, v);
+  assert.equal((await h({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '1999-01-01' } })).result.protocolVersion, PROTOCOL_VERSION, 'unknown revision: offer our newest');
   assert.equal(init.result.serverInfo.name, 'open-sky-telemetry');
   const list = await h({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
   assert.deepEqual(list.result.tools.map((t) => t.name).sort(), ['find_satellites_overhead', 'get_space_weather_aurora', 'get_sun_moon_ephemeris', 'list_tracked_satellites']);
@@ -436,7 +438,12 @@ test('MCP handler: initialize, tools/list, all four tools, errors', async () => 
   assert.ok((await call('find_satellites_overhead', { lat: 52.52, lng: 13.405, timestamp: '2026-11-28T13:42:30Z' })).satellites.length >= 1);
   assert.ok((await call('find_satellites_overhead', { lat: 52.52, lng: 13.405, timestamp: T, satellite: 'ISS' })).passes.length >= 3);
   assert.ok((await call('get_space_weather_aurora', { lat: 69.65, lng: 18.96 })).aurora);
-  assert.equal((await call('list_tracked_satellites', { group: 'stations' })).length, 9);
+  const listed = await call('list_tracked_satellites', { group: 'stations' });
+  assert.equal(listed.count, 9);
+  assert.equal(listed.satellites.length, 9);
+  assert.equal(listed.isLive, false);
+  assert.ok(TOOLS.every((t) => t.annotations.readOnlyHint === true));
+  assert.equal((await h({ jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'list_tracked_satellites', arguments: 'nonsense' } })).result.isError, undefined, 'non-object arguments are treated as none');
   const bad = await h({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_sun_moon_ephemeris', arguments: { lat: 200, lng: 0 } } });
   assert.equal(bad.result.isError, true);
   assert.equal((await h({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'nope' } })).error.code, -32602);
@@ -456,7 +463,7 @@ test('MCP stdio + CLI end-to-end (child processes)', async () => {
   const until = Date.now() + 10000;
   while (lines.length < 3 && Date.now() < until) await new Promise((r) => setTimeout(r, 25));
   child.kill();
-  assert.equal(lines.find((l) => l.id === 1).result.protocolVersion, '2024-11-05');
+  assert.equal(lines.find((l) => l.id === 1).result.protocolVersion, PROTOCOL_VERSION);
   assert.equal(lines.find((l) => l.id === null).error.code, -32700);
   assert.equal(lines.find((l) => l.id === 2).result.tools.length, 4);
 
@@ -483,17 +490,17 @@ test('remediation regressions: live refresh across SDK/REST/MCP/CLI, CLI coords 
     assert.doesNotMatch(yml, /\bpush:|\bpull_request:/);
   }
 
-  // 2. SDK live: true with 5-min TTL cache + graceful seed fallback
+  // 2. SDK live: true with 2-hour element cache + graceful seed fallback
   const fresh = { ...omm(25544), EPOCH: '2026-11-28T11:30:00.000000', MEAN_ANOMALY: 77.7 };
   let gpHits = 0;
   const okSky = new sky.SkyTelemetry({
     fetchImpl: async (url) => {
-      gpHits++;
-      assert.match(url, /GROUP=stations/);
-      return new Response(JSON.stringify([fresh]), { status: 200 });
+      if (/GROUP=stations/.test(url)) gpHits++;
+      const id = /CATNR=(\d+)/.exec(url);
+      return new Response(JSON.stringify(id ? [omm(Number(id[1]))] : [fresh]), { status: 200 });
     },
   });
-  assert.equal(okSky.cacheMs, 5 * 60 * 1000);
+  assert.equal(okSky.cacheMs, 2 * 60 * 60 * 1000, 'CelesTrak asks for at most one fetch per group every two hours');
   const satsLive = await okSky.listSatellites({ group: 'stations', live: true });
   assert.equal(satsLive.isLive, true);
   assert.equal(satsLive.fallback, false);
@@ -501,7 +508,7 @@ test('remediation regressions: live refresh across SDK/REST/MCP/CLI, CLI coords 
   const posLive = await okSky.position('ISS', T, { live: true });
   assert.equal(posLive.isLive, true);
   assert.equal(posLive.fallback, false);
-  assert.equal(gpHits, 1, '5-min TTL cache prevents duplicate CelesTrak fetch');
+  assert.equal(gpHits, 1, 'the element cache prevents a second CelesTrak fetch');
   const overLive = await okSky.overhead(52.52, 13.405, { timestamp: T, live: true });
   assert.equal(overLive.isLive, true);
   assert.equal(overLive.fallback, false);
@@ -575,7 +582,7 @@ test('remediation regressions: live refresh across SDK/REST/MCP/CLI, CLI coords 
   assert.equal(pComma.status, 0, pComma.stderr);
   const pSpace = run('passes', 'ISS', '48.14', '11.58', '--time', T, '--json');
   assert.equal(pSpace.status, 0, pSpace.stderr);
-  assert.equal(JSON.parse(pComma.stdout).length, JSON.parse(pSpace.stdout).length);
+  assert.equal(JSON.parse(pComma.stdout).count, JSON.parse(pSpace.stdout).count);
 
   const posJsonFirst = run('position', '--json', 'ISS', '--time', T);
   assert.equal(posJsonFirst.status, 0, posJsonFirst.stderr);
@@ -637,4 +644,142 @@ test('workflows pin every action to a commit', () => {
     const uses = readFileSync(join(ROOT, '.github/workflows', wf), 'utf8').match(/uses: .*/g);
     for (const u of uses) assert.match(u, /@[0-9a-f]{40}( |$)/, u);
   }
+});
+
+// ---------------- consistency across surfaces ----------------
+/** Fake CelesTrak: answers every group and every CATNR with the seed's own records, and logs the URLs. */
+const fakeCelesTrak = (log, { fail } = {}) => async (url) => {
+  log.push(url);
+  if (fail && fail.test(url)) throw new Error('network down');
+  const id = /CATNR=(\d+)/.exec(url);
+  const rows = id ? [omm(Number(id[1]))] : seed.satellites.map((x) => x.omm);
+  return new Response(JSON.stringify(rows), { status: 200 });
+};
+
+test('live refresh fetches the group that is asked for, not just the stations', async () => {
+  const log = [];
+  const t = new sky.SkyTelemetry({ fetchImpl: fakeCelesTrak(log) });
+  const noaa = await t.position('NOAA 20', T, { live: true });
+  assert.equal(noaa.isLive, true);
+  assert.deepEqual(log.map((u) => /GROUP=(\w+)/.exec(u)?.[1]), ['weather'], 'a weather satellite refreshes the weather group');
+
+  log.length = 0;
+  const hubble = await t.nextPasses('hubble', 52.52, 13.405, { start: T, hours: 6, live: true });
+  assert.equal(hubble.isLive, true);
+  assert.deepEqual(log.map((u) => /GROUP=(\w+)/.exec(u)?.[1]), ['visual', 'science']);
+
+  log.length = 0;
+  const sl = await t.listSatellites({ group: 'starlink', live: true });
+  assert.equal(sl.isLive, true);
+  assert.equal(log.length, 8, 'the Starlink sample is fetched one object at a time');
+  assert.ok(log.every((u) => /CATNR=\d+&FORMAT=json$/.test(u)), 'never the whole Starlink group');
+
+  log.length = 0;
+  const all = await t.overhead(52.52, 13.405, { timestamp: T, live: true });
+  assert.equal(all.isLive, true);
+  assert.deepEqual(log.map((u) => /GROUP=(\w+)/.exec(u)?.[1]), ['stations'], 'everything else is already cached');
+});
+
+test('live refresh: a partial outage is reported as fallback and stops at the first failure', async () => {
+  const log = [];
+  const t = new sky.SkyTelemetry({ fetchImpl: fakeCelesTrak(log, { fail: /GROUP=visual/ }) });
+  const r = await t.overhead(52.52, 13.405, { timestamp: T, live: true });
+  assert.equal(r.isLive, false);
+  assert.equal(r.fallback, true);
+  assert.match(r.liveError, /network down/);
+  assert.deepEqual(log.map((u) => /GROUP=(\w+)/.exec(u)?.[1]), ['stations', 'visual']);
+  assert.equal((await t.overhead(52.52, 13.405, { timestamp: T, group: 'stations', live: true })).isLive, true, 'the part that worked is live');
+
+  const own = new sky.SkyTelemetry({ fetchImpl: fakeCelesTrak([]) });
+  own.addTLE(`MY SAT\n${ISS_L1.replace('25544U', '99001U').slice(0, 68)}\n${ISS_L2.replace('25544 ', '99001 ').slice(0, 68)}`, 'mine');
+  const mine = await own.listSatellites({ group: 'mine', live: true });
+  assert.equal(mine.length, 1);
+  assert.equal(mine.isLive, false, 'hand-loaded elements have no upstream');
+  assert.equal(mine.fallback, false);
+});
+
+test('refreshFromCelesTrak: `as` files unknown objects under that group', async () => {
+  const t = new sky.SkyTelemetry({ seed: { ...seed, satellites: seed.satellites.filter((x) => x.group === 'stations') }, fetchImpl: fakeCelesTrak([]) });
+  assert.equal((await t.refreshFromCelesTrak('weather')).updated, 9, 'without `as`, only known satellites are updated');
+  assert.equal((await t.refreshFromCelesTrak('gnss', { as: 'gnss' })).updated, seed.satellites.length);
+  assert.equal(t.listSatellites({ group: 'gnss', limit: 500 }).length, seed.satellites.length - 9);
+  await assert.rejects(t.refreshFromCelesTrak('nope'), RangeError);
+});
+
+test('geostationary satellites respect the minimum elevation', () => {
+  const t = new sky.SkyTelemetry();
+  const el = t.look('METEOSAT-11', 52.52, 13.405, { timestamp: T }).elevationDeg;
+  assert.ok(el > 25 && el < 35);
+  const [p] = t.nextPasses('METEOSAT-11', 52.52, 13.405, { start: T, hours: 24, minElevationDeg: 10 });
+  assert.equal(p.continuous, true);
+  assert.equal(p.durationSec, 86400);
+  assert.equal(typeof p.tcaRangeKm, 'number');
+  assert.equal(typeof p.sunlit, 'boolean');
+  assert.equal(t.nextPasses('METEOSAT-11', 52.52, 13.405, { start: T, hours: 24, minElevationDeg: 40 }).length, 0);
+  assert.equal(t.nextPasses('GOES 19', 52.52, 13.405, { start: T, hours: 24 }).length, 0, 'below the horizon from Berlin');
+});
+
+test('world catalogue: bundled, selectable and a superset of the curated stations', () => {
+  const w = sky.loadWorldSatellites();
+  assert.equal(w.count, w.satellites.length);
+  assert.ok(w.count > 400);
+  const t = new sky.SkyTelemetry({ catalog: 'world' });
+  assert.equal(t.sats.size, w.count);
+  assert.equal(t.health().catalog, 'world');
+  assert.equal(t.resolve('iss').noradId, 25544);
+  assert.ok(t.listSatellites({ group: 'gnss', limit: 500 }).length > 100);
+  assert.equal(new sky.SkyTelemetry().health().catalog, 'seed');
+  assert.throws(() => new sky.SkyTelemetry({ catalog: 'galaxy' }), RangeError);
+  assert.deepEqual(readFileSync(join(ROOT, 'data/satellites-world.json.gz')), readFileSync(join(ROOT, 'python/shadojus_sky_telemetry/data/satellites-world.json.gz')));
+});
+
+test('CLI: the JSON shape does not depend on --live', () => {
+  const run = (...a) => spawnSync(process.execPath, [join(ROOT, 'src/cli.mjs'), ...a], { encoding: 'utf8' });
+  const sats = JSON.parse(run('satellites', '--group', 'weather', '--json').stdout);
+  assert.deepEqual(Object.keys(sats), ['count', 'isLive', 'fallback', 'satellites']);
+  assert.equal(sats.count, 16);
+  const passes = JSON.parse(run('passes', 'ISS', '52.52,13.405', '--time', T, '--json').stdout);
+  assert.deepEqual(Object.keys(passes), ['satellite', 'noradId', 'lat', 'lng', 'count', 'isLive', 'fallback', 'passes']);
+  assert.equal(passes.count, passes.passes.length);
+  const world = JSON.parse(run('satellites', '--catalog', 'world', '--group', 'gnss', '--json').stdout);
+  assert.ok(world.count > 100);
+  assert.equal(run('satellites', '--catalog', 'galaxy').status, 2);
+  assert.match(run('passes', 'METEOSAT-11', '52.52,13.405', '--time', T).stdout, /geostationary/);
+  assert.deepEqual(JSON.parse(run('passes', 'ISS', '--lat', '52.52', '--lon', '13.405', '--time', T, '--json').stdout), passes, '--lon is accepted like --lng');
+});
+
+test('HTTP: conditional requests, uncached errors, pass elevation and a complete OpenAPI document', async () => {
+  await withServer({ now: () => Date.parse(T) }, async (base) => {
+    const first = await fetch(`${base}/v1/ephemeris?lat=52.52&lng=13.405`);
+    const etag = first.headers.get('etag');
+    assert.equal(first.headers.get('cache-control'), 'public, max-age=30');
+    for (const inm of [etag, `W/${etag}`, `"other", ${etag}`, '*']) {
+      assert.equal((await fetch(`${base}/v1/ephemeris?lat=52.52&lng=13.405`, { headers: { 'if-none-match': inm } })).status, 304, inm);
+    }
+    assert.equal((await fetch(`${base}/v1/ephemeris?lat=52.52&lng=13.405`, { headers: { 'if-none-match': '"other"' } })).status, 200);
+    for (const bad of ['/v1/ephemeris?lat=999&lng=0', '/v1/satellites?id=nope', '/nope']) {
+      const r = await fetch(base + bad);
+      assert.ok(r.status >= 400);
+      assert.equal(r.headers.get('cache-control'), 'no-store', bad);
+      assert.equal(r.headers.get('etag'), null, bad);
+    }
+    const low = await (await fetch(`${base}/v1/satellites?id=25544&lat=52.52&lng=13.405&passes=1&minElevation=0`)).json();
+    const high = await (await fetch(`${base}/v1/satellites?id=25544&lat=52.52&lng=13.405&passes=1&minElevation=40`)).json();
+    assert.ok(low.passes.length > high.passes.length);
+    assert.ok(high.passes.every((p) => p.maxElevationDeg >= 40));
+    assert.equal((await fetch(`${base}/v1/satellites?id=25544&lat=52.52&lng=13.405&passes=1&minElevation=x`)).status, 400);
+  });
+  const refs = JSON.stringify(OPENAPI).match(/#\/components\/(schemas|responses)\/\w+/g);
+  for (const r of refs) { const [, , kind, name] = r.split('/'); assert.ok(OPENAPI.components[kind][name], r); }
+  for (const [path, item] of Object.entries(OPENAPI.paths)) {
+    if (path.startsWith('/v1/') && path !== '/v1/sources') assert.doesNotMatch(JSON.stringify(item.get.responses[200]), /"schema":\{"type":"object"\}/, `${path} describes its response`);
+  }
+});
+
+test('one version everywhere', () => {
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+  assert.equal(sky.VERSION, pkg.version);
+  assert.equal(OPENAPI.info.version, pkg.version);
+  assert.match(readFileSync(join(ROOT, 'python/pyproject.toml'), 'utf8'), new RegExp(`^version = "${pkg.version}"$`, 'm'));
+  assert.match(readFileSync(join(ROOT, 'python/shadojus_sky_telemetry/client.py'), 'utf8'), new RegExp(`^VERSION = "${pkg.version}"$`, 'm'));
 });

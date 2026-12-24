@@ -84,15 +84,15 @@ const MIRRORS = [
   ['data/seed.json', 'docs/data/seed.json'],
   ['data/seed.json', 'python/shadojus_sky_telemetry/data/seed.json'],
   ['data/SOURCES.json', 'python/shadojus_sky_telemetry/data/SOURCES.json'],
+  ['data/satellites-world.json.gz', 'python/shadojus_sky_telemetry/data/satellites-world.json.gz'],
 ];
 
 export function syncMirrors(check) {
   let drift = 0;
   for (const [from, to] of MIRRORS) {
-    const src = readFileSync(join(ROOT, from), 'utf8');
+    const src = readFileSync(join(ROOT, from));
     const dst = join(ROOT, to);
-    const cur = existsSync(dst) ? readFileSync(dst, 'utf8') : null;
-    if (cur === src) continue;
+    if (existsSync(dst) && readFileSync(dst).equals(src)) continue;
     if (check) { console.error(`drift: ${to} differs from ${from}`); drift++; continue; }
     mkdirSync(dirname(dst), { recursive: true });
     writeFileSync(dst, src);

@@ -545,6 +545,8 @@ def next_passes(
     prev_v = f(t0)
     if prev_v > 0 and classify_orbit(el) == "GEO":
         la = look_angles(el, lat, lng, t0, height_m=height_m)
+        if la["elevationDeg"] < min_elevation_deg:
+            return []
         return [
             {
                 "noradId": el["noradId"],
@@ -553,11 +555,13 @@ def next_passes(
                 "aos": _iso_sec(t0),
                 "tca": _iso_sec(t0),
                 "los": _iso_sec(t_end),
-                "durationSec": int(hours * 3600),
+                "durationSec": int(math.floor(hours * 3600 + 0.5)),
                 "maxElevationDeg": la["elevationDeg"],
                 "aosAzimuthDeg": la["azimuthDeg"],
                 "tcaAzimuthDeg": la["azimuthDeg"],
                 "losAzimuthDeg": la["azimuthDeg"],
+                "tcaRangeKm": la["rangeKm"],
+                "sunlit": la["sunlit"],
                 "visible": False,
             }
         ]

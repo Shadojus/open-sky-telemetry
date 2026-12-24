@@ -5,11 +5,16 @@ Python 3.9 stdlib only.
 """
 
 from datetime import datetime, timezone, timedelta
+import gzip
 import json
 import math
+import os
 from pathlib import Path
 import re
+import stat
+import tempfile
 import time
+import uuid
 from typing import Any, Dict, List, Optional, Union
 import urllib.parse
 import urllib.request
@@ -36,7 +41,7 @@ from .spaceweather import (
     parse_solar_wind_summary,
 )
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ALLOWED_HOSTS = ("celestrak.org", "services.swpc.noaa.gov")
 GROUPS = ("stations", "science", "weather", "starlink")
 CELESTRAK_GROUPS = (
@@ -58,12 +63,27 @@ CELESTRAK_GROUPS = (
 )
 UPSTREAM = {
     "celestrakGp": lambda group: f"https://celestrak.org/NORAD/elements/gp.php?GROUP={urllib.parse.quote(group)}&FORMAT=json",
+    "celestrakGpById": lambda norad_id: f"https://celestrak.org/NORAD/elements/gp.php?CATNR={int(norad_id)}&FORMAT=json",
     "kp": "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json",
     "windSpeed": "https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json",
     "windMag": "https://services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json",
 }
 
+# CelesTrak groups that refresh each bundled group. The Starlink group has thousands of
+# objects, so its few sampled satellites are fetched one by one instead.
+LIVE_SOURCES: Dict[str, Any] = {
+    "stations": ("stations",),
+    "science": ("visual", "science"),
+    "weather": ("weather",),
+    "starlink": "by-id",
+}
+# CelesTrak updates GP data about every two hours and asks clients not to fetch a group more often.
+GP_CACHE_MS = 2 * 60 * 60 * 1000.0
+SPACE_WEATHER_CACHE_MS = 5 * 60 * 1000.0
+FAILURE_TTL_MS = 30_000.0
+
 _seed_cache: Optional[Dict[str, Any]] = None
+_world_cache: Optional[Dict[str, Any]] = None
 _sources_cache: Optional[Dict[str, Any]] = None
 
 
@@ -105,6 +125,32 @@ def load_sources() -> Dict[str, Any]:
         return _sources_cache
     except Exception as e:
         raise RuntimeError(f"could not load SOURCES.json: {e}")
+
+
+def load_world_satellites() -> Dict[str, Any]:
+    """Larger bundled catalogue (about 530 objects: stations, visual, weather, science, GNSS, amateur)."""
+    global _world_cache
+    if _world_cache is None:
+        path = Path(__file__).parent / "data" / "satellites-world.json.gz"
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            _world_cache = json.load(f)
+    return _world_cache
+
+
+def _private_cache_dir() -> Optional[Path]:
+    """Per-user cache directory (0700), or None when the path is a link or belongs to someone else."""
+    try:
+        uid = os.getuid() if hasattr(os, "getuid") else -1
+        d = Path(tempfile.gettempdir()) / f"open-sky-telemetry-{uid if uid >= 0 else 'user'}"
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode):
+            return None
+        if uid >= 0 and (st.st_uid != uid or (st.st_mode & 0o077) != 0):
+            return None
+        return d
+    except OSError:
+        return None
 
 
 def assert_allowed_url(url: str) -> str:
@@ -170,6 +216,27 @@ def fetch_celestrak_gp(group: str = "stations") -> List[Dict[str, Any]]:
     return out
 
 
+def fetch_celestrak_by_id(norad_id: int) -> List[Dict[str, Any]]:
+    """Live CelesTrak GP record(s) for one catalogue number."""
+    wanted = int(norad_id)
+    if wanted <= 0:
+        raise ValueError("norad_id must be a positive integer")
+    rows = fetch_json(UPSTREAM["celestrakGpById"](wanted))
+    if not isinstance(rows, list):
+        raise ValueError("CelesTrak response is not an array")
+    out = []
+    for r in rows:
+        try:
+            if normalize_elements(r)["noradId"] == wanted:
+                out.append(r)
+        except Exception:
+            pass
+    return out
+
+
+_REAL_FETCH_JSON = fetch_json
+
+
 def fetch_kp_index() -> List[Dict[str, Any]]:
     """Live NOAA SWPC planetary Kp (last 7 days, 3-hourly)."""
     rows = parse_kp_rows(fetch_json(UPSTREAM["kp"]))
@@ -207,19 +274,98 @@ def _to_iso_ms(ms: float) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
+class SatelliteNotFound(KeyError):
+    """Unknown satellite id or name. A KeyError whose message reads like any other error."""
+
+    def __str__(self) -> str:
+        return str(self.args[0]) if self.args else ""
+
+
 class SkyTelemetry:
     """Catalogue + engines bound together. Deterministic for a given seed + timestamp."""
 
-    def __init__(self, seed: Optional[Dict[str, Any]] = None, cache_ms: float = 300000.0):
+    def __init__(
+        self,
+        seed: Optional[Dict[str, Any]] = None,
+        cache_ms: float = GP_CACHE_MS,
+        *,
+        catalog: str = "seed",
+    ):
+        """catalog="world" swaps the 42 curated satellites for the larger bundled catalogue.
+
+        cache_ms is how long live orbital elements are kept (space weather: at most 5 minutes).
+        """
+        if catalog not in ("seed", "world"):
+            raise ValueError("catalog must be 'seed' or 'world'")
+        if seed is None:
+            seed = load_seed()
+            if catalog == "world":
+                world = load_world_satellites()
+                seed = {**seed, "generatedAt": world.get("builtAt", seed.get("generatedAt")), "satellites": world["satellites"]}
+        self.catalog = catalog
         self.cache_ms = cache_ms
         self._live: Dict[str, Any] = {}
-        self.set_seed(seed if seed is not None else load_seed())
+        self._failed: Dict[str, Any] = {}
+        self.set_seed(seed)
+
+    def _once(self, key: str, load: Any) -> Any:
+        """Run a refresh; a failure is remembered briefly so an outage is not hammered."""
+        now = time.time() * 1000.0
+        failed = self._failed.get(key)
+        if failed and now - failed["at"] < min(FAILURE_TTL_MS, self.cache_ms):
+            raise failed["err"]
+        try:
+            value = load()
+        except Exception as exc:
+            self._failed[key] = {"at": now, "err": exc}
+            raise
+        self._failed.pop(key, None)
+        return value
 
     def ensure_live(self, group: str = "stations") -> Dict[str, Any]:
-        """Refresh CelesTrak GP elements with 5-min TTL cache and graceful seed fallback."""
+        """Refresh one CelesTrak group (cached for cache_ms, 2 hours by default) with graceful seed fallback."""
         try:
-            self.refresh_from_celestrak(group)
+            self._once(f"gp:{group}", lambda: self.refresh_from_celestrak(group))
             return {"isLive": True, "fallback": False}
+        except Exception as exc:
+            return {"isLive": False, "fallback": True, "liveError": str(exc)}
+
+    def ensure_live_for(self, group: Optional[str] = None) -> Dict[str, Any]:
+        """Refresh the elements a query uses: one catalogue group, or every group when none is given.
+
+        isLive is true only when all of them are live; the first failure stops the run, so an
+        outage costs one attempt. Satellites added by hand (add_tle) have no upstream.
+        """
+        groups = [group] if group else list(dict.fromkeys(s["group"] for s in self.sats.values()))
+        any_live = False
+        try:
+            for g in groups:
+                src = LIVE_SOURCES.get(g) or ((g,) if g in CELESTRAK_GROUPS else None)
+                if src == "by-id":
+                    ids = [s["noradId"] for s in self.sats.values() if s["group"] == g]
+                    if not ids:
+                        continue
+                    key = f"gp:{g}-sample"
+
+                    def load_sample(ids: List[int] = ids, g: str = g) -> List[Dict[str, Any]]:
+                        rows: List[Dict[str, Any]] = []
+                        for norad_id in ids:
+                            # A decayed object answers with plain text; anything else ends the run.
+                            try:
+                                rows.extend(fetch_celestrak_by_id(norad_id))
+                            except json.JSONDecodeError:
+                                pass
+                        if not rows:
+                            raise ValueError(f"upstream celestrak.org returned no elements for {g}")
+                        return rows
+
+                    self._once(key, lambda key=key, load_sample=load_sample: self._refresh(key, load_sample, lambda existing: existing["group"] if existing else None))
+                    any_live = True
+                elif src:
+                    for name in src:
+                        self._once(f"gp:{name}", lambda name=name: self.refresh_from_celestrak(name))
+                    any_live = True
+            return {"isLive": any_live, "fallback": False}
         except Exception as exc:
             return {"isLive": False, "fallback": True, "liveError": str(exc)}
 
@@ -283,7 +429,7 @@ class SkyTelemetry:
             alias_map = {"iss": 25544, "tiangong": 48274, "hubble": 20580}
             return self.resolve(alias_map[q])
         if hit is None:
-            raise KeyError(f"unknown satellite: {id_or_name}")
+            raise SatelliteNotFound(f"unknown satellite: {id_or_name}")
         return hit
 
     def list_satellites(
@@ -295,6 +441,7 @@ class SkyTelemetry:
         """List satellites in catalogue matching filters."""
         if group and group not in GROUPS and not any(s["group"] == group for s in self.sats.values()):
             raise ValueError(f"unknown group: {group}")
+        limit = int(_num(limit, "limit", 1, 500))
         ql = str(q).lower() if q else None
         out = []
         for s in self.sats.values():
@@ -303,7 +450,7 @@ class SkyTelemetry:
             if ql and ql not in s["name"].lower() and str(s["noradId"]) != ql:
                 continue
             out.append(SkyTelemetry.summary(s))
-        return out[: max(1, min(500, limit))]
+        return out[:limit]
 
     def get_satellite(self, id_or_name: Any) -> Dict[str, Any]:
         """Get satellite summary and original OMM dict."""
@@ -312,7 +459,7 @@ class SkyTelemetry:
 
     def position(self, id_or_name: Any, timestamp: Any = None, *, live: bool = False) -> Dict[str, Any]:
         """Get sub-satellite position at timestamp."""
-        meta = self.ensure_live("stations") if live else {"isLive": False, "fallback": False}
+        meta = self.ensure_live_for(self.resolve(id_or_name)["group"]) if live else {"isLive": False, "fallback": False}
         s = self.resolve(id_or_name)
         pos = satellite_position(s["el"], timestamp)
         pos["group"] = s["group"]
@@ -358,14 +505,18 @@ class SkyTelemetry:
         *,
         min_elevation_deg: float = 0.0,
         group: Optional[str] = None,
-        limit: int = 20,
+        limit: int = 25,
         height_m: float = 0.0,
         live: bool = False,
     ) -> Dict[str, Any]:
         """Satellites above min_elevation_deg for an observer, highest first."""
         lat = _num(lat, "lat", -90.0, 90.0)
         lng = _num(lng, "lng", -180.0, 180.0)
-        meta = self.ensure_live("stations") if live else {"isLive": False, "fallback": False}
+        min_elevation_deg = _num(min_elevation_deg, "min_elevation_deg", -90.0, 90.0)
+        limit = int(_num(limit, "limit", 1, 500))
+        if group and group not in GROUPS and not any(s["group"] == group for s in self.sats.values()):
+            raise ValueError(f"unknown group: {group}")
+        meta = self.ensure_live_for(group) if live else {"isLive": False, "fallback": False}
         ms = to_millis(timestamp)
         out = []
         for s in self.sats.values():
@@ -385,7 +536,7 @@ class SkyTelemetry:
             "minElevationDeg": min_elevation_deg,
             "count": len(out),
             **meta,
-            "satellites": out[: max(1, min(500, limit))],
+            "satellites": out[:limit],
         }
 
     def next_passes(
@@ -404,8 +555,9 @@ class SkyTelemetry:
         lat = _num(lat, "lat", -90.0, 90.0)
         lng = _num(lng, "lng", -180.0, 180.0)
         hours = _num(hours, "hours", 0.01, 240.0)
+        min_elevation_deg = _num(min_elevation_deg, "min_elevation_deg", -90.0, 90.0)
         if live:
-            self.ensure_live("stations")
+            self.ensure_live_for(self.resolve(id_or_name)["group"])
         s = self.resolve(id_or_name)
         return next_passes(
             s["el"],
@@ -444,7 +596,7 @@ class SkyTelemetry:
             try:
                 cached = self._live.get("sw")
                 now = time.time() * 1000.0
-                if cached and now - cached["at"] < min(self.cache_ms, 5 * 60000.0):
+                if cached and now - cached["at"] < min(self.cache_ms, SPACE_WEATHER_CACHE_MS):
                     kp_series = cached["v"]["kpSeries"]
                     solar_wind = cached["v"]["solarWind"]
                 else:
@@ -502,23 +654,67 @@ class SkyTelemetry:
     def refresh_from_celestrak(
         self, group: str = "stations", *, as_group: Optional[str] = None
     ) -> Dict[str, Any]:
-        """Replace/merge elements from a live CelesTrak group (cached >= 2 h per group)."""
-        key = f"gp:{group}"
-        now = time.time() * 1000.0
-        cached = self._live.get(key)
-        if cached and now - cached["at"] < self.cache_ms:
-            return {"group": group, "updated": 0, "cached": True}
-        rows = fetch_celestrak_gp(group)
+        """Merge a live CelesTrak group into the catalogue (kept for cache_ms per group).
+
+        Known satellites are updated in place and keep their group. Objects the catalogue does
+        not know are added only for "stations" (new crew and cargo vehicles) or when as_group
+        names the group to file them under.
+        """
+        if group not in CELESTRAK_GROUPS:
+            raise ValueError(f"unsupported CelesTrak group: {group}")
+        add_as = as_group or ("stations" if group == "stations" else None)
+        r = self._refresh(
+            f"gp:{group}",
+            lambda: fetch_celestrak_gp(group),
+            lambda existing: existing["group"] if existing else add_as,
+        )
+        return {"group": group, **r}
+
+    def _refresh(self, key: str, load: Any, group_for: Any) -> Dict[str, Any]:
+        """Load rows once per cache_ms (memory, then the per-user disk cache, then upstream) and merge them."""
+        at = time.time() * 1000.0
+        mem = self._live.get(key)
+        if mem and at - mem["at"] < self.cache_ms:
+            return {"updated": 0, "cached": True}
+        # A patched fetch_json (tests, custom transports) must never read or write the shared disk cache.
+        cache_dir = _private_cache_dir() if self.cache_ms > 0 and fetch_json is _REAL_FETCH_JSON else None
+        disk_path = cache_dir / (re.sub(r"[^a-z0-9-]", "-", key) + ".json") if cache_dir else None
+        rows: Optional[List[Dict[str, Any]]] = None
+        from_disk = False
+        if disk_path is not None:
+            try:
+                parsed = json.loads(disk_path.read_text(encoding="utf-8"))
+                age = at - float(parsed["at"])
+                if isinstance(parsed.get("rows"), list) and 0 <= age < self.cache_ms:
+                    rows, at, from_disk = parsed["rows"], float(parsed["at"]), True
+            except Exception:
+                pass  # missing, stale or corrupt cache file
+        if rows is None:
+            rows = load()
+            if disk_path is not None:
+                part = disk_path.with_name(f"{disk_path.name}.{uuid.uuid4()}")
+                try:
+                    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump({"at": at, "rows": rows}, f)
+                    os.replace(part, disk_path)
+                except OSError:
+                    try:
+                        os.unlink(part)
+                    except OSError:
+                        pass
         updated = 0
-        local_group = as_group or ("science" if group == "visual" else group)
         for r in rows:
-            norad_id = int(r["NORAD_CAT_ID"])
-            existing = self.sats.get(norad_id)
-            if existing or local_group == "stations":
-                self._add(r, existing["group"] if existing else local_group, "celestrak-gp")
+            try:
+                g = group_for(self.sats.get(int(r["NORAD_CAT_ID"])))
+                if not g:
+                    continue
+                self._add(r, g, "celestrak-gp")
                 updated += 1
-        self._live[key] = {"at": now}
-        return {"group": group, "updated": updated, "cached": False}
+            except Exception:
+                pass  # invalid record
+        self._live[key] = {"at": at}
+        return {"updated": updated, "cached": from_disk}
 
     def add_tle(self, text: str, group: str = "custom") -> int:
         """Load extra satellites from TLE text."""
@@ -550,6 +746,7 @@ class SkyTelemetry:
         return {
             "status": "ok",
             "version": VERSION,
+            "catalog": self.catalog,
             "satellites": len(self.sats),
             "seedGeneratedAt": self.seed.get("generatedAt"),
             "oldestElementAgeDays": _round(max(ages), 2) if ages else None,

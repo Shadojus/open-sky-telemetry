@@ -6,16 +6,22 @@ Faithful Python stdlib port of @shadojus/open-sky-telemetry.
 from .client import (
     ALLOWED_HOSTS,
     CELESTRAK_GROUPS,
+    GP_CACHE_MS,
     GROUPS,
+    LIVE_SOURCES,
+    SatelliteNotFound,
+    SPACE_WEATHER_CACHE_MS,
     SkyTelemetry,
     VERSION,
     assert_allowed_url,
+    fetch_celestrak_by_id,
     fetch_celestrak_gp,
     fetch_json,
     fetch_kp_index,
     fetch_solar_wind,
     load_seed,
     load_sources,
+    load_world_satellites,
 )
 from .ephemeris import (
     AU_KM,
@@ -81,12 +87,18 @@ from .spaceweather import (
     parse_solar_wind_summary,
 )
 
-__version__ = "1.0.0"
+__version__ = VERSION
 
 __all__ = [
     "__version__",
     "VERSION",
     "SkyTelemetry",
+    "SatelliteNotFound",
+    "LIVE_SOURCES",
+    "GP_CACHE_MS",
+    "SPACE_WEATHER_CACHE_MS",
+    "fetch_celestrak_by_id",
+    "load_world_satellites",
     "load_seed",
     "load_sources",
     "assert_allowed_url",
