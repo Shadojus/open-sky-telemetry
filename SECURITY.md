@@ -1,6 +1,6 @@
 # Security
 
-Please report vulnerabilities privately through the contact form on
+Please report vulnerabilities privately through the contact section of
 [shadojus.com](https://shadojus.com/#kontakt), not in a public issue. Only the latest version on `main` is supported.
 
 ## What this project can and cannot reach
