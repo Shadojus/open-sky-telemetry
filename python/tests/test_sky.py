@@ -365,6 +365,21 @@ class TestEphemerisHelpers(unittest.TestCase):
         self.assertEqual(len(term["points"]), 37)
         self.assertEqual(term["nightPole"], "south")
 
+    def test_to_millis_fractional_seconds_and_spaceweather_utc_offset(self):
+        from shadojus_sky_telemetry.spaceweather import parse_kp_rows, parse_solar_wind_summary
+
+        base_ms = to_millis("2026-11-28T12:00:00Z")
+        self.assertEqual(to_millis("2026-11-28T12:00:00.5Z"), base_ms + 500.0)
+        self.assertAlmostEqual(to_millis("2026-11-28T12:00:00.1234567Z"), base_ms + 123.4567, places=2)
+        self.assertEqual(
+            parse_solar_wind_summary({"time_tag": "2026-11-28T13:25:00+02:00", "proton_speed": 450}, None)["time"],
+            "2026-11-28T11:25:00Z",
+        )
+        self.assertEqual(
+            parse_kp_rows([{"time_tag": "2026-11-28T13:25:00+02:00", "Kp": 3}]),
+            [{"time": "2026-11-28T11:25:00Z", "kp": 3.0}],
+        )
+
 
 class TestNetworkSafety(unittest.TestCase):
     def test_redirects_are_refused(self):

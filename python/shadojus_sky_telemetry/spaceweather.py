@@ -26,16 +26,17 @@ def _round(x: Optional[float], d: int = 3) -> Optional[float]:
 
 
 def _parse_iso_to_sec_iso(t: str) -> Optional[str]:
-    s = str(t).replace(" ", "T")
-    s = re.sub(r"\.\d+$", "", s)
+    s = str(t).strip().replace(" ", "T")
+    s = re.sub(r"\.\d+(?=(?:[zZ]|[+-]\d\d:?\d\d)?$)", "", s)
     if not re.search(r"[zZ]|[+-]\d\d:?\d\d$", s):
         s += "Z"
-    s_clean = s.replace("Z", "+00:00").replace("z", "+00:00")
+    s_clean = re.sub(r"[zZ]$", "+00:00", s)
+    s_clean = re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", s_clean)
     try:
         dt = datetime.fromisoformat(s_clean)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     except Exception:
         return None
 

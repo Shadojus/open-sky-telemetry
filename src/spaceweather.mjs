@@ -8,6 +8,13 @@ const DEG = 180 / Math.PI;
 /** Geomagnetic north pole of the centred dipole (IGRF-14, epoch 2025.0, approx.). */
 export const GEOMAG_POLE = Object.freeze({ lat: 80.8, lng: -72.8 });
 
+function parseIsoSec(time) {
+  if (time === null || time === undefined || time === '') return null;
+  const s = String(time).trim().replace(' ', 'T').replace(/(\.\d+)(?=(?:[zZ]|[+-]\d\d:?\d\d)?$)/, '');
+  const ms = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(s) ? s : `${s}Z`);
+  return Number.isFinite(ms) ? new Date(ms).toISOString().replace('.000Z', 'Z') : null;
+}
+
 /**
  * Normalise SWPC `noaa-planetary-k-index.json`. Accepts both the current
  * array-of-objects form ({time_tag, Kp, ...}) and the legacy array-of-arrays
@@ -26,10 +33,9 @@ export function parseKpRows(rows) {
     } else continue;
     const v = Number(kp);
     if (!time || !Number.isFinite(v) || v < 0 || v > 9) continue;
-    const s = String(time).replace(' ', 'T').replace(/\.\d+$/, '');
-    const ms = Date.parse(/Z$/.test(s) ? s : `${s}Z`);
-    if (Number.isNaN(ms)) continue;
-    out.push({ time: new Date(ms).toISOString().replace('.000Z', 'Z'), kp: Math.round(v * 100) / 100 });
+    const iso = parseIsoSec(time);
+    if (!iso) continue;
+    out.push({ time: iso, kp: Math.round(v * 100) / 100 });
   }
   out.sort((a, b) => (a.time < b.time ? -1 : a.time > b.time ? 1 : 0));
   return out;
@@ -42,7 +48,7 @@ export function parseSolarWindSummary(speed, mag) {
   const t = s?.time_tag ?? m?.time_tag ?? null;
   const num = (v) => (v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
   return {
-    time: t ? new Date(Date.parse(/Z$/.test(t) ? t : `${t}Z`)).toISOString().replace('.000Z', 'Z') : null,
+    time: parseIsoSec(t),
     speedKms: num(s?.proton_speed ?? s?.WindSpeed),
     btNt: num(m?.bt ?? m?.Bt),
     bzNt: num(m?.bz_gsm ?? m?.Bz),
