@@ -783,3 +783,12 @@ test('one version everywhere', () => {
   assert.match(readFileSync(join(ROOT, 'python/pyproject.toml'), 'utf8'), new RegExp(`^version = "${pkg.version}"$`, 'm'));
   assert.match(readFileSync(join(ROOT, 'python/shadojus_sky_telemetry/client.py'), 'utf8'), new RegExp(`^VERSION = "${pkg.version}"$`, 'm'));
 });
+
+test('spaceweather parsers handle malformed time_tag and explicit timezone offsets', () => {
+  assert.deepEqual(sky.parseSolarWindSummary({ time_tag: 'not-a-date', proton_speed: 450 }, null), {
+    time: null, speedKms: 450, btNt: null, bzNt: null,
+  });
+  assert.equal(sky.parseSolarWindSummary({ time_tag: '2026-11-28T11:25:00+00:00', proton_speed: 450 }, null).time, '2026-11-28T11:25:00Z');
+  assert.equal(sky.parseSolarWindSummary({ time_tag: '2026-11-28T13:25:00+02:00', proton_speed: 450 }, null).time, '2026-11-28T11:25:00Z');
+  assert.deepEqual(sky.parseKpRows([{ time_tag: '2026-11-28T13:25:00+02:00', Kp: 3 }]), [{ time: '2026-11-28T11:25:00Z', kp: 3 }]);
+});

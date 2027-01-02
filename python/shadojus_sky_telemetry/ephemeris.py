@@ -104,11 +104,17 @@ def _parse_millis(t: Any = None) -> float:
                 raise ValueError("timestamp must be finite")
             return float(val * 1000.0 if val < 1e11 else val)
         try:
-            s_clean = s.replace("Z", "+00:00").replace("z", "+00:00")
+            s_clean = re.sub(r"[zZ]$", "+00:00", s)
+            s_clean = re.sub(r"([+-]\d\d)(\d\d)$", r"\1:\2", s_clean)
+            extra_ms = 0.0
+            m_frac = re.match(r"^(.*[T ]\d\d:\d\d:\d\d)\.(\d+)(.*)$", s_clean)
+            if m_frac:
+                s_clean = m_frac.group(1) + m_frac.group(3)
+                extra_ms = float(f"0.{m_frac.group(2)}") * 1000.0
             dt = datetime.fromisoformat(s_clean)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
-            return (dt - _EPOCH_UTC).total_seconds() * 1000.0
+            return (dt - _EPOCH_UTC).total_seconds() * 1000.0 + extra_ms
         except Exception:
             raise ValueError(f"invalid timestamp: {t}")
     raise TypeError(f"invalid timestamp type: {type(t)}")
