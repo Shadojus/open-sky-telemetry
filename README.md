@@ -163,7 +163,7 @@ node tools/parity-fixture.mjs
 npm run check
 ```
 
-Both workflows in `.github/workflows/` are started by hand (`workflow_dispatch`); nothing runs or deploys on push.
+Both workflows in `.github/workflows/` are started by hand (`workflow_dispatch`). GitHub Pages publishes `docs/` from `main`, so every merge to `main` updates the static explorer.
 
 ---
 
